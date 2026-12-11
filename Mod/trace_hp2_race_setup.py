@@ -1,0 +1,3156 @@
+"""Capture the race setup of a private HP2 PC 242 test session."""
+
+import argparse
+from collections import deque
+import ctypes as C
+from ctypes import wintypes as W
+from datetime import datetime
+from hashlib import sha256
+import json
+from math import cos, dist, isfinite, sin, tau
+from pathlib import Path, PureWindowsPath
+from random import Random
+from struct import pack, pack_into, unpack
+from time import monotonic
+from zlib import crc32
+
+from capture_hp2_crash import (
+    BREAKPOINTS, CREATE_PROCESS, EXCEPTION, EXIT_PROCESS, Wow64Context, _api, capture,
+    close, get_context, open_thread, read_process, read_words, require,
+)
+from lan_vehicle_sync import (
+    BACKUP, BUSTED, EVENT_LABELS, HELICOPTER, POLICE, PURSUIT, RACER, ROADBLOCK,
+    HELICOPTER_OBJECT, HELICOPTER_SLOTS, ROADBLOCK_POLICE, SPIKE_OBJECT, SPIKE_SLOTS,
+    SPIKES, TRAFFIC, UNKNOWN_PLAYER, LanVehicleSync,
+    LIVE_EFFECT_MS, PLAYBACK_DELAY, PROJECTILE_EVENTS, PROJECTILE_IMPACT, TIRE_PUNCTURE,
+    PROJECTILE_LAUNCH, PROJECTILE_OBJECT, PROJECTILE_SLOTS,
+    POLICE_RADIO, RADIO_BANK_COUNT, RADIO_LEAD, RADIO_MAX_AGE_MS, SESSION_TIMEOUT,
+    NO_SKID_HEIGHT, WHEEL_FX_MAX_AGE, load_settings, valid_pose,
+)
+
+
+BUILD_SHA256 = "3a08f1051319dc83341a63e61e7184496d3b92f7843712b195456d86b7f262c8"
+PROBES = {
+    0x101240: (b"\x55", "race_factory"),
+    0x0C5B50: (b"\x55", "load_ai_racer_prototypes"),
+    0x0C8349: (b"\x68", "allocate_network_car_prototype"),
+    0x0C8DAA: (b"\x83", "grid_roster"),
+    0x0C8E3C: (b"\x8b", "ai_grid_entry"),
+    0x0C8E6B: (b"\xe8", "spawn_native_ai"),
+    0x0C8E72: (b"\x8b", "network_grid_entry"),
+}
+GRID_COMPLETE = 0x0C8EAB
+GRID_PROBES = (0x0C8E3C, 0x0C8E6B, 0x0C8E72)
+VEHICLE_BUDGET = 0x0C8C9A
+LAN_AI_TUNE = 0x0C8BF5
+LAN_CONNECTED_COUNT = 0x0F727C
+LAN_NETWORK_ROSTER = 0x0E4954
+ADVANCED_DIFFICULTY = 2
+WORLD_GRID_BUILD = 0x01B290
+LAN_SETUP_TIMER = 0x0F71F5
+LAN_SERVER_DEFAULTS = 0x0F8506
+LAN_SETUP_MILLISECONDS = 10_000
+LAN_SHARED_SETUP_MILLISECONDS = 120_000
+TRAFFIC_SPAWN = 0x0C907B
+TRAFFIC_CREATED = 0x0C9086
+CIVILIAN_CARS = tuple(range(24, 38))
+LAN_TRAFFIC_COUNT = 5
+LAN_BOT_COUNT = 4
+LAN_RACER_TARGET = LAN_BOT_COUNT + 1
+LAN_MAX_HUMANS = 8
+LAN_POLICE_COUNT = 4
+PAIRED_POLICE_COUNT = 8
+PAIRED_PATROL_COUNT = 4
+NATIVE_LAN_VEHICLE_BUDGET = 16
+LAN_PATROL_COUNT = 2
+STOCK_BOT_GRID = tuple(range(7, 7 - LAN_BOT_COUNT, -1))
+STOCK_HOST_GRID = 7 - LAN_BOT_COUNT
+GRID_POSITION_OFFSET = 0x2BC
+MIN_START_SEPARATION = 4.0
+# Stock Cars/cars.ini IDs. Class 1 has no stock police skin.
+RACERS_BY_CLASS = {
+    1: (4, 10, 11, 12),
+    2: (1, 2, 8, 16, 19),
+    3: (0, 5, 6, 13, 15, 20),
+    4: (3, 14, 18, 22, 23),
+    5: (7, 9, 17, 21),
+}
+POLICE_BY_CLASS = {2: (8, 16), 3: (0, 5, 6, 13, 20), 4: (14, 18), 5: (7,)}
+CAR_CLASSES = {car: car_class for car_class, cars in RACERS_BY_CLASS.items() for car in cars}
+POLICE_ROSTER_SPAWN = 0x0C8DFD
+POLICE_PATROL_REGISTERED = 0x0ABACD
+POLICE_RESERVE_REGISTERED = 0x0ABB15
+POLICE_PURSUIT_STARTED = 0x0A9D29
+POLICE_PURSUIT_REARM = 0x0A9D2B
+POLICE_SYNC_EVENTS = {
+    0x0A8BCB: (BACKUP, b"\x8b", 0x0A8BCE, b"\x50"),
+    0x0AC09E: (ROADBLOCK, b"\x8b", 0x0AC0A4, b"\x8b"),
+    0x0AF1BF: (SPIKES, b"\x8b", 0x0AF1C2, b"\x8b"),
+    0x0ACBB1: (HELICOPTER, b"\x5f", 0x0ACBB2, b"\x5e"),
+}
+# PC 242 native pools and placement routine, verified against BUILD_SHA256.
+POLICE_MANAGER = 0x303348
+HELICOPTER_POOL = 0x3031AC
+SPIKE_ENABLE = 0x0C72D0
+SPIKE_DISABLE = 0x0C7330
+PLACE_SPIKE = 0x0C7390
+PLACE_ROADBLOCK_CAR = 0x0A6380
+SET_ACTOR_ENABLED = 0x0CC920
+SET_ACTOR_ENABLED_RETURN = 0x0CC94E
+VEHICLE_RENDER_CALLS = {0x0D8882: 0x0D8887, 0x0D88E8: 0x0D88ED}
+PLACE_POLICE_RETURN = 0x0A642A
+SPIKE_VTABLE = 0x263638
+HELICOPTER_VTABLE = 0x2629D0
+POLICE_CAR_VTABLE = 0x2625B0
+START_NATIVE_PATROL = 0x0AB860
+NATIVE_PATROL_POINT_CALL = 0x0AB91D
+NATIVE_PATROL_POINT_RETURN = 0x0AB920
+SET_CAR_FORWARD_SPEED = 0x0164D0
+PATROL_START_SPEED = 15.0
+POLICE_POOL_SELECTORS = {
+    0x0AB750: (0x0AB776, b"\x56", "patrol"),
+    0x0AB780: (0x0AB7B6, b"\x0f", "reserve"),
+    0x0AB7C0: (0x0AB7E5, b"\x0f", "reserve_count"),
+}
+PROJECTILE_VTABLE = 0x262B58
+SET_PROJECTILE_ENABLED = 0x0B49D0
+PROJECTILE_SOUND = 0x119480
+PROJECTILE_PARTICLES = 0x01CB50
+CAMERA_MATRIX_READY = 0x00D649
+CAMERA_MATRIX_NEXT = 0x00D64C
+MAIN_VIEWPORT = 0x322C08
+MAIN_VIEW_RETURN = (0x045BED, 0x04D5AD, 0x09C3FD, 0x0D7739)
+IMPACT_SHAKE_SECONDS = 0.42
+SPEECH_BANK_TABLE = 0x42E838
+SPEECH_BANK_STRIDE = 0x60
+PLAY_SPEECH = 0x1239D0
+SPEECH_SAMPLE = 0x123A09
+SPEECH_STREAM_STARTED = 0x123A31
+SPEECH_EPILOGUE = 0x123A86
+SPEECH_RETURN = 0x123A8C
+SPEECH_CALLBACK_RETURN = 0x123AAE
+AUDIO_CHANNEL_TABLE = 0x44E240
+AUDIO_CHANNEL_COUNT = 0x44E33F
+RADIO_CHANNEL_SERVICE = 0x1EDD27
+RADIO_CHANNEL_NEXT = 0x1EDDD4
+SPIKE_CONTACT = 0x0C3065
+SPIKE_CONTACT_NEXT = 0x0C312B
+TIRE_STATE_OFFSET = 0x1F10
+WHEEL_VISUAL_ENTRY = 0x02C210
+WHEEL_VISUAL_READY = 0x02C4FE
+SKELETON_POSE_BUFFER = 0x443124
+SKELETON_NODE_SIZE = 0x30
+# Front left, front right, rear right, rear left in the native physics array.
+WHEEL_NODE_ORDER = (0, 1, 3, 2)
+FLAT_WHEEL_SCALE = (1.04, 0.78, 0.78)
+FLAT_WHEEL_DROP = 0.06
+RACE_CLOCK = 0x3221DC
+TIRE_POP_SOUND = 0x119020
+FLAT_TIRE_SPARK_CALL = 0x017359
+FLAT_TIRE_SPARK_NEXT = 0x01735E
+FLAT_TIRE_SPARKS = 0x01F500
+TIRE_SMOKE_EMITTER = 5
+NATIVE_SKID_CREATE = 0x0CECE0
+NATIVE_SKID_APPEND = 0x0CED90
+PAVED_WHEEL_SURFACES = (0, 1, 11, 12, 13, 17, 18, 19, 20, 22)
+WHEEL_FX_INTERVAL = 0.1
+POLICE_ARCHIVES = {"radio.viv", "rtrloc.viv", "disploc.viv",
+                   "19loc.viv", "27loc.viv", "31loc.viv", "46loc.viv"}
+PROJECTILE_LOCAL_LAUNCH = 0x0B3C91
+PROJECTILE_LOCAL_RETURN = 0x0B3D3B
+PROJECTILE_COLLISION = 0x0B4F65
+PROJECTILE_COLLISION_RETURN = 0x0B5026
+PROJECTILE_COLLISION_AUDIO = 0x0B4F57
+PROJECTILE_IMPULSE_START = 0x0B4FC8
+PROJECTILE_IMPULSE_END = 0x0B5012
+PROJECTILE_AUDIO_PROBES = {
+    0x0B4CD2: (PROJECTILE_LAUNCH, 0x0B4CD7),
+    0x0B4DEE: (PROJECTILE_LAUNCH, 0x0B4DF3),
+    0x0B4D5B: (PROJECTILE_IMPACT, 0x0B4D60),
+    PROJECTILE_COLLISION_AUDIO: (PROJECTILE_IMPACT, 0x0B4F5C),
+}
+POLICE_SYNC_REARM = {after: offset for offset, (_, _, after, _) in POLICE_SYNC_EVENTS.items()}
+POLICE_SPAWN_ON_APPROACH = 0x0AFAA4
+POLICE_SPAWN_AHEAD = 0x0AFB4C
+BUSTED_OVERLAY = 0x077721
+RACE_END_SCHEDULED = 0x0FD237
+RACE_RESULTS_WINDOW = 0x08C15B
+LAN_RACE_END_CHECK = 0x0FD219
+LAN_RACE_END_RETURN = 0x0FD2B2
+LAN_OBSERVER_EMPTY_GRID = 0x0C8C39
+LAN_OBSERVER_DUMMY_ROW = 0x0DCEB6
+LAN_CLIENT_TICK = 0x0DBEBB
+LAN_CLIENT_TICK_NEXT = 0x0DBEC2
+LAN_OBSERVER_CAMERA = 0x0DB9B0
+LAN_OBSERVER_MAX_TICKS = 240
+LAN_OBSERVER_PROBES = {
+    LAN_CLIENT_TICK: (b"\x0f", "lan_observer_tick"),
+    LAN_CLIENT_TICK_NEXT: (b"\x83", "lan_observer_rearm"),
+}
+NETSTATS_INITIAL_LIST = 0x0ED6C3
+NETSTATS_REFRESH_LIST = 0x0EDAC3
+NETSTATS_LIST_ENDS = (NETSTATS_INITIAL_LIST, NETSTATS_REFRESH_LIST)
+NETSTATS_RENDER_ROW = 0x0EDE30
+NETSTATS_VTABLE = 0x263EE8
+NETSTATS_NEXT_INSTRUCTION = 6
+NETSTATS_PROBES = {
+    NETSTATS_INITIAL_LIST: (b"\x8b", "netstats_list_end"),
+    NETSTATS_REFRESH_LIST: (b"\x8b", "netstats_list_end"),
+    NETSTATS_INITIAL_LIST + NETSTATS_NEXT_INSTRUCTION: (b"\x68", "netstats_rearm"),
+    NETSTATS_REFRESH_LIST + NETSTATS_NEXT_INSTRUCTION: (b"\x68", "netstats_rearm"),
+}
+GAME_STATE_POINTER = 0x43C024
+LAN_RACE_VTABLE = 0x264A98
+AI_PROTOTYPES = 0x303288
+COP_PROTOTYPE_VTABLE = 0x2634AC
+VEHICLE_PROBES = {
+    VEHICLE_BUDGET: (b"\x8b", "vehicle_budget"),
+    LAN_AI_TUNE: (b"\xe8", "lan_ai_tune"),
+    LAN_CONNECTED_COUNT: (b"\x8b", "lan_connected_count"),
+    LAN_NETWORK_ROSTER: (b"\x53", "lan_network_roster"),
+    WORLD_GRID_BUILD: (b"\x55", "world_grid_build"),
+    LAN_SETUP_TIMER: (b"\x8b", "lan_setup_timer"),
+    LAN_SERVER_DEFAULTS: (b"\x89", "lan_server_defaults"),
+    TRAFFIC_SPAWN: (b"\xe8", "native_traffic_spawn"),
+    TRAFFIC_CREATED: (b"\x8b", "native_traffic_created"),
+    POLICE_ROSTER_SPAWN: (b"\xe8", "native_police_spawn_call"),
+    POLICE_PATROL_REGISTERED: (b"\xb0", "native_police_patrol_registered"),
+    POLICE_RESERVE_REGISTERED: (b"\xb0", "native_police_reserve_registered"),
+    POLICE_PURSUIT_STARTED: (b"\x6a", "native_police_pursuit_started"),
+    POLICE_PURSUIT_REARM: (b"\x8b", "native_police_pursuit_rearm"),
+    POLICE_SPAWN_ON_APPROACH: (b"\x49", "native_police_spawn_on_approach"),
+    POLICE_SPAWN_AHEAD: (b"\x89", "native_police_spawn_ahead"),
+    BUSTED_OVERLAY: (b"\x6a", "native_busted_overlay"),
+    RACE_END_SCHEDULED: (b"\x89", "race_end_scheduled"),
+    LAN_RACE_END_CHECK: (b"\x8b", "lan_race_end_check"),
+    LAN_RACE_END_RETURN: (b"\x5f", "lan_race_end_rearm"),
+    LAN_OBSERVER_EMPTY_GRID: (b"\xe8", "lan_observer_empty_grid"),
+    LAN_OBSERVER_DUMMY_ROW: (b"\x8d", "lan_observer_dummy_row"),
+    RACE_RESULTS_WINDOW: (b"\x68", "race_results_window"),
+}
+for offset, (_, opcode, after, after_opcode) in POLICE_SYNC_EVENTS.items():
+    VEHICLE_PROBES[offset] = (opcode, "native_police_sync_event")
+    VEHICLE_PROBES[after] = (after_opcode, "native_police_sync_rearm")
+for offset, (_, after) in PROJECTILE_AUDIO_PROBES.items():
+    VEHICLE_PROBES[offset] = (b"\xe8", "native_projectile_effect")
+    VEHICLE_PROBES[after] = (b"\x83", "native_projectile_rearm")
+PROJECTILE_REARM = {after: offset for offset, (_, after) in PROJECTILE_AUDIO_PROBES.items()}
+VEHICLE_RENDER_REARMS = {after: call for call, after in VEHICLE_RENDER_CALLS.items()}
+for call, after in VEHICLE_RENDER_CALLS.items():
+    VEHICLE_PROBES[call] = (b"\xe8", "replica_vehicle_render")
+    VEHICLE_PROBES[after] = (b"\xa1", "replica_vehicle_render_next")
+POLICE_SELECTOR_REARMS = {end: entry for entry, (end, _, _) in POLICE_POOL_SELECTORS.items()}
+for entry, (end, opcode, _) in POLICE_POOL_SELECTORS.items():
+    VEHICLE_PROBES[entry] = (opcode, "police_replica_pool")
+    VEHICLE_PROBES[end] = (b"\xc3", "police_replica_pool_return")
+VEHICLE_PROBES[NATIVE_PATROL_POINT_CALL] = (b"\xff", "native_patrol_seed_point")
+VEHICLE_PROBES[PLACE_ROADBLOCK_CAR] = (b"\x55", "police_replica_place")
+VEHICLE_PROBES[PLACE_POLICE_RETURN] = (b"\xc2", "police_replica_place_return")
+VEHICLE_PROBES[SET_ACTOR_ENABLED] = (b"\x55", "police_replica_enable")
+VEHICLE_PROBES[SET_ACTOR_ENABLED_RETURN] = (b"\xc2", "police_replica_enable_return")
+VEHICLE_PROBES[PROJECTILE_COLLISION] = (b"\x8b", "native_projectile_collision")
+VEHICLE_PROBES[PROJECTILE_COLLISION_RETURN] = (b"_", "native_projectile_collision_return")
+VEHICLE_PROBES[PROJECTILE_IMPULSE_START] = (b"\xd8", "native_projectile_impulse_start")
+VEHICLE_PROBES[PROJECTILE_IMPULSE_END] = (b"\x8b", "native_projectile_impulse_end")
+VEHICLE_PROBES[PROJECTILE_LOCAL_LAUNCH] = (b"\x8d", "native_projectile_local_launch")
+VEHICLE_PROBES[PROJECTILE_LOCAL_RETURN] = (b"_", "native_projectile_local_return")
+VEHICLE_PROBES[CAMERA_MATRIX_READY] = (b"\x8b", "projectile_camera_matrix")
+VEHICLE_PROBES[CAMERA_MATRIX_NEXT] = (b"\x8d", "projectile_camera_rearm")
+VEHICLE_PROBES[SPEECH_SAMPLE] = (bytes((0x85,)), "police_radio_sample")
+VEHICLE_PROBES[SPEECH_STREAM_STARTED] = (bytes((0x6A,)), "police_radio_started")
+VEHICLE_PROBES[SPEECH_RETURN] = (bytes((0xC2,)), "police_radio_rearm")
+VEHICLE_PROBES[RADIO_CHANNEL_SERVICE] = (bytes((0x8B,)), "police_radio_channel")
+VEHICLE_PROBES[RADIO_CHANNEL_NEXT] = (bytes((0x33,)), "police_radio_channel_next")
+VEHICLE_PROBES[SPIKE_CONTACT] = (bytes((0xA8,)), "spike_tire_contact")
+VEHICLE_PROBES[SPIKE_CONTACT_NEXT] = (bytes((0x8B,)), "spike_tire_contact_next")
+VEHICLE_PROBES[FLAT_TIRE_SPARK_CALL] = (bytes((0xE8,)), "flat_tire_effect")
+VEHICLE_PROBES[FLAT_TIRE_SPARK_NEXT] = (bytes((0x8B,)), "flat_tire_effect_next")
+VEHICLE_PROBES[WHEEL_VISUAL_ENTRY] = (bytes((0x55,)), "flat_wheel_visual_entry")
+VEHICLE_PROBES[WHEEL_VISUAL_READY] = (bytes((0x5F,)), "flat_wheel_visual_ready")
+X86_REGISTERS = 0x10003
+X86_REGISTERS_WITH_FPU = 0x1002B
+
+write_process = _api("WriteProcessMemory", W.BOOL, W.HANDLE, C.c_void_p, C.c_void_p,
+                     C.c_size_t, C.POINTER(C.c_size_t))
+flush_instruction_cache = _api("FlushInstructionCache", W.BOOL, W.HANDLE,
+                               C.c_void_p, C.c_size_t)
+set_context = _api("Wow64SetThreadContext", W.BOOL, W.HANDLE, C.POINTER(Wow64Context))
+
+
+def _write_byte(handle, address: int, value: bytes) -> None:
+    raw = C.create_string_buffer(value)
+    require(write_process(handle, address, raw, 1, None))
+    require(flush_instruction_cache(handle, address, 1))
+
+
+def _write_data(handle, address: int, data: bytes) -> None:
+    raw = C.create_string_buffer(data)
+    require(write_process(handle, address, raw, len(data), None))
+
+
+def _native_bot_row(car_selection: int, number: int, grid_index: int = 0) -> bytes:
+    row = bytearray(0x54)
+    name = f"LAN AI {number}".encode("ascii")
+    row[0x18:0x18 + len(name)] = name
+    pack_into("<I", row, 0x14, grid_index)
+    pack_into("<I", row, 0x34, 3)
+    pack_into("<I", row, 0x3C, car_selection)
+    return bytes(row)
+
+
+def _lan_bot_allowance(humans: int) -> int:
+    return max(0, LAN_RACER_TARGET - humans)
+
+
+def _lan_human_rows(handle, config: int, count: int) -> tuple:
+    rows = tuple(read_words(handle, config + 0xF8 + slot * 0x54, 21) for slot in range(count))
+    if any(not row or row[2] or not (row[0] or row[1]) for row in rows):
+        return ()
+    return rows
+
+
+def _lan_lineup_random(car_ids: tuple[int, ...], group: bytes) -> Random:
+    return Random(group + pack(f"<{len(car_ids)}I", *car_ids))
+
+
+def _lan_racer_cars(car_ids: tuple[int, ...], count: int) -> tuple[int, list[int]]:
+    host = car_ids[0]
+    car_class = CAR_CLASSES[host]
+    # The Crown Victoria is loaded as a police vehicle. Its racer initialization
+    # failed repeatedly before the native LAN grid finished building.
+    eligible = [car for car in RACERS_BY_CLASS[car_class] if car != 7]
+    unused = [car for car in eligible if car not in car_ids]
+    candidates = unused or eligible
+    rng = _lan_lineup_random(car_ids, b"racers")
+    cars = rng.sample(candidates, min(count, len(candidates)))
+    cars.extend(rng.choices(candidates, k=count - len(cars)))
+    return car_class, cars
+
+
+def _native_police_row(car_selection: int, index: int, patrol_count: int = LAN_PATROL_COUNT) -> bytes:
+    row = bytearray(0x54)
+    pack_into("<2I", row, 0x08, 1, int(index >= patrol_count))
+    pack_into("<I", row, 0x14, 10 + index)
+    pack_into("<I", row, 0x3C, car_selection)
+    return bytes(row)
+
+
+def _netstats_row_frame(stack: int, return_address: int, screen: int, name: bytes) -> tuple[int, bytes]:
+    # This descriptor belongs only to the UI call. State 0 and slot -1 tell the
+    # native renderer to skip race-place lookups. Its scalar stats are zeroed.
+    descriptor = bytearray(0x88)
+    descriptor[4:4 + len(name)] = name
+    pack_into("<h", descriptor, 0x1C, -1)
+    frame = stack - len(descriptor) - 5 * 4
+    return frame, pack("<5I", return_address, frame + 5 * 4, 0, 0, screen) + descriptor
+
+
+def _grid_row(handle, address: int) -> dict:
+    row = read_words(handle, address, 0x54 // 4)
+    if row is None:
+        return {"unreadable": True}
+    return {"field_00": row[0], "field_04": row[1], "field_08": row[2],
+            "police_reserve": row[0x0C // 4] if row[2] else None,
+            "grid_index": row[0x14 // 4], "field_34": row[0x34 // 4], "field_3c": row[0x3C // 4],
+            "field_40": row[0x40 // 4]}
+
+
+class RaceSetupTrace:
+    def __init__(self, report: Path, native_lan_bot: bool = False,
+                 native_lan_traffic: bool = False, native_lan_police: bool = False,
+                 lan_setup_10s: bool = False, sync_settings: tuple[str, bytes] | None = None,
+                 game_dir: Path | None = None, shared_police: bool = False):
+        self.report = report
+        self.armed = {}
+        self.native_lan_bot = native_lan_bot
+        self.native_lan_traffic = native_lan_traffic
+        self.native_lan_police = native_lan_police
+        self.shared_police = shared_police
+        self.physical_patrols = False
+        self.remote_patrols = {}
+        self.paired_pursuit = False
+        self.local_patrol_slots = set()
+        self.foreign_patrols = set()
+        self.last_pursuit_replicas = ()
+        self.patrol_seed_points = {}
+        self.patrol_seed_at = 0.0
+        self.pursuit_motion = {}
+        self.pursuit_motion_at = 0.0
+        self.last_hazard_capture = ()
+        self.last_hazard_replication = ()
+        self.lan_setup_10s = lan_setup_10s
+        self.bot_rows = ()
+        self.previous_bots = {}
+        self.netstats_bots = {}
+        self.netstats_call = None
+        self.netstats_logged = False
+        self.observer_ticks = 0
+        self.observer_call = None
+        self.hazard_call = None
+        self.remote_spikes = {}
+        self.remote_helicopters = {}
+        self.placed_roadblock_cars = {}
+        self.remote_projectiles = {}
+        self.projectile_effects = deque(maxlen=64)
+        self.projectile_hits = deque(maxlen=32)
+        self.projectile_shakes = deque(maxlen=8)
+        self.radio_queue = deque(maxlen=32)
+        self.radio_archives = {}
+        self.radio_pending = None
+        self.radio_holds = {}
+        self.tire_state = {}
+        self.visual_tire_masks = (0,) * 24
+        self.flat_visual_pending = None
+        self.flat_visual_restore = {}
+        self.puncture_sounds = {}
+        self.tire_role_at = 0.0
+        self.wheel_fx_world = 0
+        self.wheel_fx_at = {}
+        self.skid_render_at = 0.0
+        self.wheel_fx_playback = deque(maxlen=192)
+        self.game_dir = game_dir
+        self.projectile_impulse = None
+        self.projectile_collision = {}
+        self.projectile_collision_audio = {}
+        self.shared_racers = ()
+        self.last_pending_finish = ()
+        self.police_rows = ()
+        self.previous_police = {}
+        self.police_calls_remaining = 0
+        self.traffic_config = None
+        self.traffic_remaining = 0
+        self.traffic_cars = ()
+        self.busted = False
+        self.prepared_grid = None
+        self.sync_settings = sync_settings
+        self.sync = None
+        self.sync_config = 0
+        self.sync_cars = ()
+        self.sync_actors = {}
+        self.vehicle_render_poses = {}
+        self.authoritative_vehicle_samples = {}
+        self.sync_notices = deque(maxlen=3)
+        self.sync_reported = False
+        self.sync_failed = False
+        self.sync_last_pose = None
+        self.last_sync_status = None
+        self.sync_metrics_at = 0.0
+        self.sync_applied_count = 0
+        self.traffic_correction_max = 0.0
+
+    def _close_sync(self) -> None:
+        if self.sync is not None:
+            self.sync.close()
+        self.sync = None
+        self.sync_config = 0
+        self.sync_cars = ()
+        self.sync_actors.clear()
+        self.vehicle_render_poses.clear()
+        self.authoritative_vehicle_samples.clear()
+        self.physical_patrols = False
+        self.remote_patrols.clear()
+        self.paired_pursuit = False
+        self.local_patrol_slots.clear()
+        self.foreign_patrols.clear()
+        self.last_pursuit_replicas = ()
+        self.patrol_seed_points = {}
+        self.patrol_seed_at = 0.0
+        self.pursuit_motion = {}
+        self.pursuit_motion_at = 0.0
+        self.last_hazard_capture = ()
+        self.last_hazard_replication = ()
+        self.remote_spikes.clear()
+        self.remote_helicopters.clear()
+        self.placed_roadblock_cars.clear()
+        self.remote_projectiles.clear()
+        self.projectile_effects.clear()
+        self.projectile_hits.clear()
+        self.projectile_shakes.clear()
+        self.radio_queue.clear()
+        self.radio_pending = None
+        self.radio_holds.clear()
+        self.tire_state.clear()
+        self.visual_tire_masks = (0,) * 24
+        self.flat_visual_pending = None
+        self.puncture_sounds = {}
+        self.tire_role_at = 0.0
+        self.wheel_fx_world = 0
+        self.wheel_fx_at.clear()
+        self.skid_render_at = 0.0
+        self.wheel_fx_playback.clear()
+        self.projectile_impulse = None
+        self.projectile_collision = {}
+        self.projectile_collision_audio = {}
+        self.sync_notices.clear()
+        self.sync_reported = False
+        self.sync_failed = False
+        self.sync_last_pose = None
+        self.last_sync_status = None
+        self.sync_metrics_at = 0.0
+        self.sync_applied_count = 0
+        self.traffic_correction_max = 0.0
+
+    def _sync_status(self, now: float) -> str:
+        if self.sync is None:
+            if self.sync_failed:
+                return "LAN Sync: setup error"
+            return "LAN Sync: waiting" if self.sync_settings else "LAN Sync: off"
+        if self.sync.hosting:
+            count = len(self.sync.peers)
+            if count:
+                return f"LAN Sync: {count} {'peer' if count == 1 else 'peers'}"
+            return "LAN Sync: waiting"
+        received = self.sync.last_received
+        if received is None:
+            return "LAN Sync: waiting"
+        if now - received >= SESSION_TIMEOUT:
+            return "LAN Sync: signal lost"
+        if self.sync_last_pose is None or now - self.sync_last_pose >= SESSION_TIMEOUT:
+            return "LAN Sync: no poses"
+        return "LAN Sync: live"
+
+    def _start_sync(self, handle, base: int, state: int) -> dict:
+        if not (self.sync_settings and self.sync_config and self.sync_cars and state):
+            return {}
+        network, server, client = read_words(handle, state + 0x68, 3) or (0, 0, 0)
+        if not all((network, server, client)):
+            return {}
+        hosting, = read_words(handle, server + 0x2C, 1) or (0,)
+        if not hosting and read_words(handle, client + 0x44, 1) in (None, (0,)):
+            return {}
+        level, = read_words(handle, state + 0x18, 1) or (0,)
+        count, = (read_words(handle, level + 0x3C, 1) if level else None) or (0,)
+        records, = (read_words(handle, level + 0x54, 1) if level else None) or (0,)
+        if not records or not 1 <= count <= 24:
+            return {"status": "stock track identity unavailable"}
+        first = read_words(handle, records, 3)
+        last = read_words(handle, records + (count - 1) * 0x24, 3)
+        if first is None or last is None:
+            return {"status": "stock track identity unreadable"}
+        try:
+            self.sync = LanVehicleSync(bool(hosting), self.sync_settings, self.sync_cars,
+                                       pack("<7I", count, *first, *last))
+        except OSError as error:
+            return {"status": "socket unavailable", "error": str(error)}
+        first_row = self.sync_config + 0xF8
+        identity, client_state = read_words(handle, client + 0x178, 2) or (0xFFFFFFFF, 0)
+        racing_client = client_state & 0xFFFF == 9 and identity >> 16 < LAN_MAX_HUMANS
+        self.physical_patrols = self.native_lan_police and (bool(hosting) or racing_client)
+        self.paired_pursuit = (self.physical_patrols and len(self.sync_cars) == 2
+                               and len(self.previous_police) == PAIRED_POLICE_COUNT)
+        if self.paired_pursuit:
+            owner = 0 if hosting else 1
+            self.local_patrol_slots = {(address - first_row) // 0x54
+                                       for index, address in enumerate(sorted(self.previous_police))
+                                       if index % 2 == owner}
+        roster = [(RACER, self.previous_bots)]
+        if self.shared_police or self.physical_patrols:
+            roster.append((POLICE, self.previous_police))
+        for kind, entries in roster:
+            for address, row in entries.items():
+                slot = (address - first_row) // 0x54
+                if 0 <= slot < 24 and row[15] < 38:
+                    self.sync_actors[slot] = kind, row[15]
+        self._arm(handle, base, LAN_CLIENT_TICK)
+        if self.physical_patrols and (not hosting or self.paired_pursuit):
+            self._arm(handle, base, PLACE_ROADBLOCK_CAR)
+            self._arm(handle, base, SET_ACTOR_ENABLED)
+        if self.paired_pursuit:
+            for entry in POLICE_POOL_SELECTORS:
+                self._arm(handle, base, entry)
+        if self.native_lan_police:
+            self._arm(handle, base, SPEECH_SAMPLE)
+        if self.native_lan_police and self.shared_police:
+            self._arm(handle, base, SPIKE_CONTACT)
+            offsets = POLICE_SYNC_EVENTS if hosting else (0x0AC09E,)
+            for offset in offsets:
+                self._arm(handle, base, offset)
+            if hosting:
+                for offset in (*PROJECTILE_AUDIO_PROBES, PROJECTILE_COLLISION, PROJECTILE_IMPULSE_START):
+                    self._arm(handle, base, offset)
+            else:
+                self._arm(handle, base, PROJECTILE_LOCAL_LAUNCH)
+        return {"role": "host" if hosting else "client", "actors_at_grid": len(self.sync_actors),
+                "police_scope": "paired" if self.paired_pursuit else "shared" if self.shared_police else
+                "physical_patrols" if self.physical_patrols else "local",
+                "local_patrol_slots": sorted(self.local_patrol_slots)}
+
+    def _sync_event(self, handle, base: int, kind: int) -> None:
+        if self.sync is None or (not self.shared_police and kind != BUSTED):
+            return
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        client, = (read_words(handle, state + 0x70, 1) if state else None) or (0,)
+        identity, = (read_words(handle, client + 0x178, 1) if client else None) or (0xFFFFFFFF,)
+        slot = identity >> 16
+        player = slot if kind == BUSTED and slot < LAN_MAX_HUMANS else UNKNOWN_PLAYER
+        self.sync.note(kind, player)
+        if self.sync.hosting:
+            self._display_sync_event(self.sync.events[-1], monotonic())
+        self._sync_tick(handle, base)
+
+    def _display_sync_event(self, event, now: float) -> None:
+        number, kind, player = event[:3]
+        if kind in PROJECTILE_EVENTS:
+            with self.report.open("a", encoding="utf-8") as file:
+                file.write(json.dumps({"probe": "lan_projectile", "sequence": number,
+                                       "event": EVENT_LABELS[kind], "target_slot": player,
+                                       "position": event[3:6],
+                                       "impulse": event[6:9] if kind == PROJECTILE_IMPACT else (),
+                                       "effects": bool(event[9]) if kind == PROJECTILE_IMPACT else True}) + "\n")
+            return
+        if kind == TIRE_PUNCTURE:
+            with self.report.open("a", encoding="utf-8") as file:
+                file.write(json.dumps({"probe": "lan_tire_puncture", "sequence": number,
+                                       "target_slot": player, "new_wheels": event[3]}) + "\n")
+            return
+        label = EVENT_LABELS[kind]
+        suffix = "" if player == UNKNOWN_PLAYER else f" P{player + 1}"
+        self.sync_notices.append(((label + suffix).encode("ascii"), now + 10))
+        with self.report.open("a", encoding="utf-8") as file:
+            file.write(json.dumps({"probe": "lan_sync_event", "sequence": number,
+                                   "event": label, "player_slot": player}) + "\n")
+
+    @staticmethod
+    def _roadblock_table(handle, base: int):
+        count, table = read_words(handle, base + POLICE_MANAGER + 0x80, 2) or (0, 0)
+        return table, count if table and 0 < count <= 255 else 0
+
+    @staticmethod
+    def _spike_pool(handle, base: int):
+        spikes = read_words(handle, base + POLICE_MANAGER + 0x88, 2) or (0, 0)
+        for slot, strip in zip(SPIKE_SLOTS, spikes):
+            if not strip or read_words(handle, strip, 1) != (base + SPIKE_VTABLE,):
+                continue
+            body, owner, flags = read_words(handle, strip + 0xE0, 3) or (0, 0, 0)
+            if body and owner and read_words(handle, owner + 0x50, 1) == (body,):
+                yield slot, (strip, body, flags & 0xFF)
+
+    @staticmethod
+    def _helicopter_pool(handle, base: int):
+        pool = read_words(handle, base + HELICOPTER_POOL, 3) or (0, 0, 0)
+        if not 1 <= pool[2] <= len(HELICOPTER_SLOTS):
+            return
+        for slot, heli in zip(HELICOPTER_SLOTS, pool[:pool[2]]):
+            if not heli or read_words(handle, heli, 1) != (base + HELICOPTER_VTABLE,):
+                continue
+            flags, = read_words(handle, heli + 0x15C, 1) or (0,)
+            body, = read_words(handle, heli + 0x144, 1) or (0,)
+            visual, = read_words(handle, heli + 0x170, 1) or (0,)
+            if body and visual and read_words(handle, visual + 0x50, 1) == (body,):
+                yield slot, (heli, body, visual, flags & 0xFFFF)
+
+    @staticmethod
+    def _projectile_pool(handle, base: int):
+        pool = read_words(handle, base + HELICOPTER_POOL + 0x0C, 6)
+        if not pool or not 1 <= pool[-1] <= len(PROJECTILE_SLOTS):
+            return
+        for slot, projectile in zip(PROJECTILE_SLOTS, pool[:pool[-1]]):
+            if (not projectile
+                    or read_words(handle, projectile, 1) != (base + PROJECTILE_VTABLE,)):
+                continue
+            body, index, state, visual = read_words(handle, projectile + 0xE0, 4) or (0, 0, 0, 0)
+            if not visual or index != slot - PROJECTILE_SLOTS.start:
+                continue
+            active, = read_words(handle, projectile + 0x104, 1) or (0,)
+            if body and read_words(handle, visual + 0x50, 1) == (body,):
+                yield slot, (projectile, body, visual, bool(state & 0xFF), bool(active & 0xFF))
+
+    @staticmethod
+    def _police_wrappers(handle, base: int, cars):
+        manager = base + POLICE_MANAGER
+        counts, = read_words(handle, manager + 0x50, 1) or (0,)
+        patrols, reserves = counts & 0xFFFF, counts >> 16
+        if patrols > 8 or reserves > 4:
+            return {}
+        slots = {actor: slot for slot, actor in enumerate(cars) if actor}
+        wrappers = {}
+        active = read_words(handle, manager, patrols) if patrols else ()
+        standby = read_words(handle, manager + 0x20, reserves) if reserves else ()
+        for police in (*(active or ()), *(standby or ())):
+            if not police or read_words(handle, police, 1) != (base + POLICE_CAR_VTABLE,):
+                continue
+            actor, = read_words(handle, police + 0x170, 1) or (0,)
+            if actor in slots:
+                wrappers[slots[actor]] = police
+        return wrappers
+
+    def _local_police_selection(self, handle, base: int, mode: str) -> int | None:
+        manager = base + POLICE_MANAGER
+        counts, = read_words(handle, manager + 0x50, 1) or (0xFFFFFFFF,)
+        reserve = mode != "patrol"
+        count = counts >> 16 if reserve else counts & 0xFFFF
+        if not 0 <= count <= (4 if reserve else 8):
+            return None
+        pool = read_words(handle, manager + (0x20 if reserve else 0), count) if count else ()
+        if pool is None:
+            return None
+        idle = [unit for unit in pool if unit and unit not in self.foreign_patrols
+                and read_words(handle, unit, 1) == (base + POLICE_CAR_VTABLE,)
+                and read_words(handle, unit + 0x23C, 1) == (0,)]
+        if mode == "reserve_count":
+            return len(idle)
+        unit = idle[0] if idle else 0
+        if unit and reserve:
+            try:
+                # The native reserve selector marks its choice with event 9.
+                _write_data(handle, unit + 0x23C, pack("<I", 3))
+            except OSError:
+                return None
+        return unit
+
+    def _log_pursuit_motion(self, handle, wrappers, bodies, now) -> None:
+        if now < self.pursuit_motion_at:
+            return
+        self.pursuit_motion_at = now + 2.0
+        tracked = {}
+        rows = []
+        for slot, unit in wrappers.items():
+            owned = slot in self.local_patrol_slots
+            if not owned and self.remote_patrols.get(slot) != unit:
+                continue
+            flags = read_words(handle, unit + 0x23C, 1)
+            _, body = bodies.get(slot, (None, 0))
+            if not flags or not body:
+                continue
+            if owned and flags[0] != 5:
+                continue
+            words = read_words(handle, body + 0x2A8, 3)
+            if not words:
+                continue
+            point = unpack("<3f", pack("<3I", *words))
+            if not all(isfinite(value) and abs(value) <= 100_000 for value in point):
+                continue
+            key = slot, unit, owned
+            tracked[key] = point
+            previous = self.pursuit_motion.get(key)
+            rows.append({"slot": slot, "role": "owner" if owned else "replica",
+                         "state": flags[0], "position": point,
+                         "distance_m": round(dist(previous, point), 2) if previous is not None else None})
+        self.pursuit_motion = tracked
+        if rows:
+            with self.report.open("a", encoding="utf-8") as file:
+                file.write(json.dumps({"probe": "lan_pursuit_motion", "host": self.sync.hosting,
+                                       "cars": rows}) + "\n")
+
+    def _plan_patrol_seed(self, handle, base, world, wrappers, now):
+        if now < self.patrol_seed_at:
+            return
+        self.patrol_seed_at = now + 0.5
+        pending = []
+        cars = read_words(handle, world + 0x14, 24) or ()
+        for slot in sorted(self.local_patrol_slots - self.patrol_seed_points.keys()):
+            unit = wrappers.get(slot)
+            if not unit:
+                continue
+            flags = read_words(handle, unit + 0x23C, 2)
+            if flags and not flags[1] & 0xFF:
+                if flags[0] == 0:
+                    pending.append((slot, unit))
+                else:
+                    # Do not move a patrol that the stock game already deployed.
+                    self.patrol_seed_points[slot] = None
+        if not pending or not cars:
+            return
+        manager = base + POLICE_MANAGER
+        pool = manager + 0x5C
+        header = read_words(handle, pool + 4, 6)
+        if not header:
+            return
+        group, count, entries, available, _, _ = header
+        if group != 1 or not 1 <= count <= 255 or not entries or not available:
+            return
+        racer_positions = []
+        for actor in cars[:len(self.sync_cars)]:
+            if not actor:
+                continue
+            body, = read_words(handle, actor + 0x6E8, 1) or (0,)
+            raw = read_words(handle, body + 0x2A8, 3) if body else None
+            if raw:
+                point = unpack("<3f", pack("<3I", *raw))
+                if all(map(isfinite, point)):
+                    racer_positions.append(point)
+        if not racer_positions:
+            return
+        candidates = []
+        used = [value for value in self.patrol_seed_points.values() if value is not None]
+        for index in range(count):
+            entry = entries + index * 0x28
+            record, = read_words(handle, entry + 0xC, 1) or (0,)
+            if not record or read_words(handle, entry + 0x1C, 1) != (0,):
+                continue
+            words = read_words(handle, record, 7)
+            if not words:
+                continue
+            x, y, z, qx, qy, qz, qw = unpack("<7f", pack("<7I", *words))
+            point = (x, y, z)
+            quat = (qx, qy, qz, qw)
+            if not all(map(isfinite, (*point, *quat))) or not 0.9 <= sum(v*v for v in quat) <= 1.1:
+                continue
+            if min(dist(point, racer) for racer in racer_positions) < 70:
+                continue
+            if any(dist(point, previous) < 120 for previous, _ in used):
+                continue
+            heading = (2 * (qx*qz + qy*qw), 1 - 2 * (qx*qx + qy*qy))
+            candidates.append((index, entry, point, heading))
+        if not candidates:
+            return
+        slot, unit = pending[0]
+        if used:
+            previous_heading = used[0][1]
+            opposed = [row for row in candidates
+                       if sum(a*b for a,b in zip(row[3], previous_heading)) < -0.5]
+            if opposed:
+                candidates = opposed
+        rng = _lan_lineup_random(self.sync_cars, b"moving-patrol" + bytes((slot,)))
+        index, entry, point, heading = rng.choice(candidates)
+        self._arm(handle, base, NATIVE_PATROL_POINT_CALL)
+        return START_NATIVE_PATROL, manager, (unit,), None, ("seed_patrol", slot, unit, (entry, index, point, heading))
+
+    def _use_patrol_seed(self, handle, base, tid, context):
+        if self.hazard_call is None:
+            return
+        call_tid, _, completion = self.hazard_call
+        if call_tid != tid or not completion or completion[0] != "seed_patrol":
+            return
+        _, _, unit, detail = completion
+        entry = detail[0]
+        pool = base + POLICE_MANAGER + 0x5C
+        counts = read_words(handle, pool + 0x10, 3)
+        saved = read_words(handle, entry + 0x1C, 3)
+        if (context.ebx != unit or context.ecx != pool or not counts or not counts[0]
+                or not saved or saved[0]):
+            return
+        available, maximum, active = counts
+        try:
+            _write_data(handle, entry + 0x1C, pack("<3I", unit, saved[1], 0))
+            try:
+                _write_data(handle, pool + 0x10, pack("<3I", available - 1, maximum, active + 1))
+            except OSError:
+                _write_data(handle, entry + 0x1C, pack("<3I", *saved))
+                raise
+        except OSError:
+            return
+        context.eax = entry
+        context.esp += 4  # Match the stock selector's RET 4.
+        context.eip = base + NATIVE_PATROL_POINT_RETURN
+
+    def _capture_hazards(self, handle, base: int, table, count):
+        for slot, (strip, body, active) in self._spike_pool(handle, base):
+            if not active:
+                continue
+            entry, = read_words(handle, strip + 0x11C, 1) or (0,)
+            index, remainder = divmod(entry - table, 0x40)
+            if not remainder and 0 <= index < count:
+                if read_words(handle, entry + 0x2C, 1) == (strip,):
+                    yield slot, (SPIKE_OBJECT, index), body
+
+        for slot, (_, body, _, flags) in self._helicopter_pool(handle, base):
+            if flags & 0x0100:
+                yield slot, (HELICOPTER_OBJECT, 0), body
+        for slot, (_, body, _, reserved, flying) in self._projectile_pool(handle, base):
+            if reserved and flying:
+                yield slot, (PROJECTILE_OBJECT, 0), body
+
+    def _prepare_spike(self, handle, slot: int, native, entry: int, pose, *, new=False):
+        strip, body, active = native
+        occupant, = read_words(handle, entry + 0x2C, 1) or (0,)
+        linked, = read_words(handle, strip + 0x11C, 1) or (0,)
+        if occupant not in (0, strip) or linked not in (0, entry):
+            return
+        if not active and not linked and not occupant:
+            return SPIKE_ENABLE, strip, (), None, ("spike", slot, strip, (entry, pose))
+        if not active:
+            return
+        if (strip, entry) == self.remote_spikes.get(slot):
+            try:
+                # The stock effect test needs both directions of this link.
+                if not linked:
+                    _write_data(handle, strip + 0x11C, pack("<I", entry))
+                if not occupant:
+                    _write_data(handle, entry + 0x2C, pack("<I", strip))
+            except OSError:
+                return
+        elif not (linked == entry and occupant == strip):
+            return
+        if new:
+            return PLACE_SPIKE, strip, (), pose, None
+        current = read_words(handle, body + 0x2A8, 12)
+        if current:
+            old_pose = unpack("<12f", pack("<12I", *current))
+            if (not valid_pose(old_pose) or dist(old_pose[:3], pose[:3]) > 0.02
+                    or dist(old_pose[3:], pose[3:]) > 0.01):
+                return PLACE_SPIKE, strip, (), pose, None
+
+    def _release_hazard(self, handle, slot, spikes, helicopters, active_slots, table, count):
+        if slot in self.remote_spikes:
+            strip, entry = self.remote_spikes[slot]
+            native = spikes.get(slot)
+            if not native or native[0] != strip or not native[2]:
+                self.remote_spikes.pop(slot)
+            elif (slot, (SPIKE_OBJECT, entry)) not in active_slots:
+                # If local gameplay reassigned it, relinquish ownership.
+                link, = read_words(handle, strip + 0x11C, 1) or (0,)
+                if link not in (0, entry):
+                    self.remote_spikes.pop(slot)
+                    return
+                try:
+                    if (table <= entry < table + count * 0x40
+                            and read_words(handle, entry + 0x2C, 1) == (strip,)):
+                        _write_data(handle, entry + 0x2C, pack("<I", 0))
+                except OSError:
+                    return
+                return SPIKE_DISABLE, strip, (), None, ("unspike", slot, strip, 0)
+        if slot in self.remote_helicopters:
+            heli = self.remote_helicopters[slot]
+            native = helicopters.get(slot)
+            if not native or native[0] != heli or native[3] != 1:
+                self.remote_helicopters.pop(slot)
+            elif (slot, (HELICOPTER_OBJECT, 0)) not in active_slots:
+                return SET_ACTOR_ENABLED, heli, (0,), None, ("unheli", slot, heli, 0)
+
+    def _sync_tick(self, handle, base: int):
+        if self.sync is None:
+            return
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        world, config = (read_words(handle, state + 0x44, 2) if state else None) or (0, 0)
+        network, = (read_words(handle, state + 0x68, 1) if state else None) or (0,)
+        phase, = (read_words(handle, network + 8, 1) if network else None) or (0,)
+        phase = phase & 0xFFFF
+        continuing = False
+        if world and config == self.sync_config and phase == 6 and self.sync.hosting:
+            manager, = read_words(handle, state + 0x5C, 1) or (0,)
+            race, = (read_words(handle, manager + 4, 1) if manager else None) or (0,)
+            continuing = bool(race and self._pending_lan_finish(handle, base, state, race))
+        if not world or config != self.sync_config or (phase != 5 and not continuing):
+            if not world or config != self.sync_config or phase != 6:
+                self.vehicle_render_poses.clear()
+                self.authoritative_vehicle_samples.clear()
+            self.projectile_effects.clear()
+            self.projectile_hits.clear()
+            self.projectile_shakes.clear()
+            self.radio_queue.clear()
+            self.radio_holds.clear()
+            self.wheel_fx_playback.clear()
+            self.puncture_sounds.clear()
+            self.wheel_fx_world = 0
+            self.visual_tire_masks = (0,) * 24
+            if not world or config != self.sync_config or (phase & 0xFFFF) != 6:
+                return
+
+        playing = phase == 5 or continuing
+        rendering = playing or (phase == 6 and not self.sync.hosting)
+        now = monotonic()
+        if playing and not self.wheel_fx_world and self.native_lan_police and self.shared_police:
+            self._arm(handle, base, FLAT_TIRE_SPARK_CALL)
+        self.wheel_fx_world = world if playing else 0
+        if not playing:
+            self.wheel_fx_playback.clear()
+
+        def actors_in_world():
+            cars = read_words(handle, world + 0x14, 24) or (0,) * 24
+            wrappers = self._police_wrappers(handle, base, cars)
+            bodies = {}
+            for slot, identity in self.sync_actors.items():
+                if not cars[slot]:
+                    continue
+                body, actual = read_words(handle, cars[slot] + 0x6E8, 2) or (0, 0xFFFFFFFF)
+                if body and actual == slot:
+                    bodies[slot] = identity, body
+            return wrappers, bodies
+
+        def capture_actors():
+            if not playing:
+                self.authoritative_vehicle_samples.clear()
+                return []
+            wrappers, bodies = actors_in_world()
+            sources = []
+            if self.shared_police or self.paired_pursuit:
+                table, count = self._roadblock_table(handle, base)
+                captured = self._capture_hazards(handle, base, table, count)
+                if self.paired_pursuit:
+                    used_kinds = set()
+                    for slot, identity, body in captured:
+                        kind, _ = identity
+                        if (kind not in (SPIKE_OBJECT, HELICOPTER_OBJECT) or kind in used_kinds
+                                or slot in self.remote_spikes or slot in self.remote_helicopters):
+                            continue
+                        used_kinds.add(kind)
+                        sources.append((slot, identity, body))
+                else:
+                    sources.extend(captured)
+            for slot, ((kind, model), body) in bodies.items():
+                police = wrappers.get(slot)
+                if kind == POLICE:
+                    if self.paired_pursuit and slot not in self.local_patrol_slots:
+                        continue
+                    if not police:
+                        continue
+                    if read_words(handle, police + 0x23C, 1) == (3,):
+                        if not (self.shared_police or self.paired_pursuit):
+                            continue
+                        kind = ROADBLOCK_POLICE
+                    elif self.physical_patrols and not self.shared_police:
+                        enabled, = read_words(handle, body + 0x2D8, 1) or (0,)
+                        shown, = read_words(handle, police + 0xD4, 1) or (0,)
+                        if not (enabled | shown) & 0xFF:
+                            continue
+                sources.append((slot, (kind, model), body))
+            actors = []
+            for slot, (kind, model), body in sources:
+                words = read_words(handle, body + 0x2A8, 12)
+                if words is not None:
+                    pose = unpack("<12f", pack("<12I", *words))
+                    if valid_pose(pose):
+                        row = (slot, kind, model, pose)
+                        actors.append(row)
+                        if kind in (RACER, TRAFFIC):
+                            self.authoritative_vehicle_samples[slot] = now, row
+            present = {row[0] for row in actors}
+            for slot, (captured, row) in tuple(self.authoritative_vehicle_samples.items()):
+                if now - captured > 0.25:
+                    self.authoritative_vehicle_samples.pop(slot)
+                elif slot not in present:
+                    actors.append(row)
+            if self.paired_pursuit:
+                hazards = tuple((slot, kind) for slot, kind, _, _ in actors
+                                if kind in (POLICE, ROADBLOCK_POLICE, HELICOPTER_OBJECT))
+                if hazards != self.last_hazard_capture:
+                    self.last_hazard_capture = hazards
+                    with self.report.open("a", encoding="utf-8") as file:
+                        file.write(json.dumps({"probe": "lan_pursuit_hazards_sent",
+                                               "host": self.sync.hosting, "objects": hazards}) + "\n")
+            return actors
+
+        if (self.shared_police and playing and not self.sync.hosting
+                and self.sync.tire_slot == UNKNOWN_PLAYER and now >= self.tire_role_at):
+            self.tire_role_at = now + 0.25
+            guest = self._active_lan_guest(handle, base)
+            if guest:
+                self.sync.tire_slot = guest[2]
+                self.sync.last_send = float("-inf")
+        validate_slot = None
+        if self.shared_police and playing and self.sync.hosting:
+            client, = read_words(handle, state + 0x70, 1) or (0,)
+            identity, = (read_words(handle, client + 0x178, 1) if client else None) or (0xFFFFFFFF,)
+
+            def validate_slot(slot):
+                return (slot != identity >> 16
+                        and read_words(handle, config + 0xF8 + slot * 0x54, 3) == (1, 0, 0))
+
+        previous_stream = self.sync.stream
+        seed_action = None
+        if playing and self.paired_pursuit:
+            wrappers, bodies = actors_in_world()
+            self._log_pursuit_motion(handle, wrappers, bodies, now)
+            connected = bool(self.sync.peers) if self.sync.hosting else self.sync.last_received is not None
+            if connected:
+                seed_action = self._plan_patrol_seed(handle, base, world, wrappers, now)
+            self.foreign_patrols = {wrapper for slot, wrapper in wrappers.items()
+                                    if slot in self.sync_actors and self.sync_actors[slot][0] == POLICE
+                                    and slot not in self.local_patrol_slots}
+        _, notices = self.sync.tick(now, capture_actors, validate_slot,
+                                    guest_pursuit=self.paired_pursuit and playing)
+        if not self.shared_police:
+            notices = [event for event in notices if event[1] in (BUSTED, POLICE_RADIO)]
+        if previous_stream != self.sync.stream:
+            self.tire_state.clear()
+            self.puncture_sounds.clear()
+            self.projectile_effects.clear()
+            self.projectile_hits.clear()
+            self.projectile_shakes.clear()
+        if playing:
+            for number, kind, slot, *data in notices:
+                if kind != TIRE_PUNCTURE:
+                    continue
+                mask, occurred_at, *reported_age = data
+                age = 0 if self.sync.hosting else self.sync.event_age_ms(occurred_at, reported_age[0], now)
+                if age <= LIVE_EFFECT_MS:
+                    for wheel in range(4):
+                        bit = 1 << wheel
+                        if mask & bit:
+                            self.puncture_sounds[slot, bit] = now + (LIVE_EFFECT_MS - age) / 1000
+                self._display_sync_event((number, kind, slot, mask), now)
+        if self.shared_police and playing and (self.sync.hosting or self.sync.last_received is not None):
+            self._sync_tires(handle, base, world, now)
+            visual_masks = list(self.sync.tire_masks)
+            local_slot = self.sync.tire_slot
+            if 0 <= local_slot < 24:
+                visual_masks[local_slot] |= self.sync.pending_tires
+            self.visual_tire_masks = tuple(visual_masks)
+            if (self.native_lan_police and any(visual_masks)
+                    and base + WHEEL_VISUAL_READY not in self.armed):
+                self._arm(handle, base, WHEEL_VISUAL_ENTRY)
+            if self.sync.wheel_effects:
+                for key, (received, row) in self.sync.wheel_effects.items():
+                    # Mod-controlled car poses already go through the client playback buffer.
+                    delay = PLAYBACK_DELAY if not self.sync.hosting and key // 4 in self.sync_actors else 0.
+                    self.wheel_fx_playback.append((received + delay, row[:5]))
+                self.sync.wheel_effects.clear()
+        applied = 0
+        action = None
+        hazard_matches = []
+        frames = ()
+        if rendering and (not self.sync.hosting or self.paired_pursuit):
+            if self.sync.hosting:
+                buffer = self.sync.guest_pursuit_buffer
+                source_time = now
+                received = buffer.last_arrival
+            else:
+                buffer = self.sync.pose_buffer
+                source_time = self.sync.pose_host_time(now)
+                received = self.sync.last_received
+            last_playback = buffer.last_playback
+            frames = buffer.playback(now, source_time)
+            if self.paired_pursuit:
+                frames = [frame for frame in frames
+                          if frame[1] in (SPIKE_OBJECT, HELICOPTER_OBJECT)
+                          or (frame[1] in (POLICE, ROADBLOCK_POLICE)
+                              and frame[0] not in self.local_patrol_slots)
+                          or (not self.sync.hosting and frame[1] in (RACER, TRAFFIC))]
+            elif not self.shared_police:
+                kinds = (RACER, TRAFFIC, POLICE) if self.physical_patrols else (RACER, TRAFFIC)
+                frames = [frame for frame in frames if frame[1] in kinds]
+            new_playback = buffer.last_playback != last_playback
+            expired = received is not None and now - received > 1.0
+            if expired:
+                self.vehicle_render_poses.clear()
+            if new_playback or (expired and (self.remote_spikes or self.remote_helicopters
+                                             or self.remote_projectiles or self.remote_patrols)):
+                self.vehicle_render_poses.clear()
+                table, count = self._roadblock_table(handle, base)
+                wrappers, bodies = actors_in_world() if frames or self.remote_patrols else ({}, {})
+                spikes = dict(self._spike_pool(handle, base))
+                helicopters = dict(self._helicopter_pool(handle, base))
+                projectiles = dict(self._projectile_pool(handle, base))
+                if self.paired_pursuit:
+                    incoming = tuple((slot, kind) for slot, kind, _, _ in frames
+                                     if kind in (POLICE, ROADBLOCK_POLICE, HELICOPTER_OBJECT))
+                    diagnosis = incoming, tuple((slot, data[3]) for slot, data in helicopters.items()) if incoming else ()
+                    if diagnosis != self.last_hazard_replication:
+                        self.last_hazard_replication = diagnosis
+                        with self.report.open("a", encoding="utf-8") as file:
+                            file.write(json.dumps({"probe": "lan_pursuit_hazards_received",
+                                                   "host": self.sync.hosting, "objects": incoming,
+                                                   "helicopter_pool": diagnosis[1]}) + "\n")
+                    remapped = []
+                    for slot, kind, model, pose in frames:
+                        if kind == SPIKE_OBJECT:
+                            active = next((key for key, (_, entry) in self.remote_spikes.items()
+                                           if entry == table + model * 0x40 and key in spikes), None)
+                            slot = active if active is not None else next(
+                                (key for key, (_, _, enabled) in spikes.items() if not enabled), None)
+                        elif kind == HELICOPTER_OBJECT:
+                            slot = next((key for key in self.remote_helicopters if key in helicopters), None)
+                            if slot is None:
+                                slot = next((key for key, (_, _, _, flags) in helicopters.items() if flags == 0), None)
+                        if slot is not None:
+                            remapped.append((slot, kind, model, pose))
+                    frames = remapped
+                active_slots = {(slot, (kind, table + model * 0x40 if kind == SPIKE_OBJECT
+                                         else model)) for slot, kind, model, _ in frames
+                                if kind != SPIKE_OBJECT or model < count}
+                if self.physical_patrols and not self.shared_police:
+                    active_patrols = {slot for slot, kind, _, _ in frames if kind in (POLICE, ROADBLOCK_POLICE)}
+                    for slot, native in tuple(self.remote_patrols.items()):
+                        if (wrappers.get(slot) != native
+                                or (not self.paired_pursuit and read_words(handle, native + 0x23C, 1) == (3,))):
+                            self.remote_patrols.pop(slot)
+                        elif slot not in active_patrols:
+                            action = (SET_ACTOR_ENABLED, native, (0,), None, ("patrol_off", slot, native, 0))
+                            break
+                if action is None:
+                    for slot in (*self.remote_spikes, *self.remote_helicopters):
+                        action = self._release_hazard(handle, slot, spikes, helicopters, active_slots,
+                                                      table, count)
+                        if action:
+                            break
+                if action is None:
+                    for slot, native in tuple(self.remote_projectiles.items()):
+                        current = projectiles.get(slot)
+                        if not current or current[0] != native or current[3]:
+                            self.remote_projectiles.pop(slot)
+                        elif (slot, (PROJECTILE_OBJECT, 0)) not in active_slots:
+                            action = (SET_PROJECTILE_ENABLED, native, (0,), None,
+                                      ("unprojectile", slot, native, 0))
+                            break
+                for slot, kind, model, pose in frames:
+                    if kind == SPIKE_OBJECT:
+                        if slot in spikes and model < count and action is None:
+                            action = self._prepare_spike(handle, slot, spikes[slot],
+                                                         table + model * 0x40, pose)
+                            hazard_matches.append(slot)
+                        continue
+                    if kind == HELICOPTER_OBJECT:
+                        if slot not in helicopters:
+                            continue
+                        heli, body, visual, flags = helicopters[slot]
+                        enabled, = read_words(handle, body + 0x2D8, 1) or (0,)
+                        owned_replica = self.remote_helicopters.get(slot) == heli
+                        if action is None and (not flags or owned_replica and not enabled & 0xFF):
+                            action = (SET_ACTOR_ENABLED, heli, (1,), None,
+                                      ("heli", slot, heli, 0))
+                        elif not (flags & 0x0100 or self.remote_helicopters.get(slot) == heli):
+                            continue
+                        hazard_matches.append(slot)
+                    elif kind == PROJECTILE_OBJECT:
+                        if slot not in projectiles:
+                            continue
+                        projectile, body, visual, reserved, _ = projectiles[slot]
+                        if reserved:
+                            continue
+                        if self.remote_projectiles.get(slot) != projectile:
+                            if action is not None:
+                                continue
+                            action = (SET_PROJECTILE_ENABLED, projectile, (1,), None,
+                                      ("projectile", slot, projectile, 0))
+                        hazard_matches.append(slot)
+                    else:
+                        identity, body = bodies.get(slot, (None, 0))
+                        if identity != (POLICE if kind == ROADBLOCK_POLICE else kind, model):
+                            continue
+                        if (kind in (POLICE, ROADBLOCK_POLICE) and self.physical_patrols
+                                and not self.shared_police):
+                            police = wrappers.get(slot)
+                            if not police or (not self.paired_pursuit
+                                              and read_words(handle, police + 0x23C, 1) == (3,)):
+                                continue
+                            flags, = read_words(handle, body + 0x2D8, 1) or (0,)
+                            raw = read_words(handle, body + 0x2A8, 3)
+                            current = unpack("<3f", pack("<3I", *raw)) if raw else ()
+                            limit = 1.5 if kind == ROADBLOCK_POLICE else 12.0
+                            moved = not current or not all(map(isfinite, current)) or dist(current, pose[:3]) > limit
+                            if self.remote_patrols.get(slot) != police or not flags & 0xFF or moved:
+                                if action is None:
+                                    action = (PLACE_ROADBLOCK_CAR, police, (1,), pose,
+                                              ("patrol_place", slot, police, body))
+                                continue
+                        if kind == ROADBLOCK_POLICE and not self.paired_pursuit:
+                            police = wrappers.get(slot)
+                            last = self.placed_roadblock_cars.get(slot)
+                            current = read_words(handle, body + 0x2A8, 3)
+                            position = unpack("<3f", pack("<3I", *current)) if current else ()
+                            relocated = (not position or not all(map(isfinite, position))
+                                         or dist(position, pose[:3]) > 1.5)
+                            if police and (last != police or relocated):
+                                if action is None:
+                                    action = (PLACE_ROADBLOCK_CAR, police, (1,), pose,
+                                              ("roadblock", slot, police, 0))
+                                continue
+                        else:
+                            self.placed_roadblock_cars.pop(slot, None)
+                    rotation = pose[3:]
+                    inverse = (*rotation[0::3], *rotation[1::3], *rotation[2::3])
+                    try:
+                        if kind in (RACER, TRAFFIC) and not self.sync.hosting:
+                            self.vehicle_render_poses[body] = now, pose
+                        if kind == TRAFFIC:
+                            raw = read_words(handle, body + 0x2A8, 3)
+                            if raw is not None:
+                                local = unpack("<3f", pack("<3I", *raw))
+                                if all(map(isfinite, local)):
+                                    self.traffic_correction_max = max(
+                                        self.traffic_correction_max, dist(local, pose[:3]))
+                        _write_data(handle, body + 0x2A8, pack("<12f", *pose))
+                        _write_data(handle, body + 0x48, pack("<9f", *inverse))
+                        if kind in (HELICOPTER_OBJECT, PROJECTILE_OBJECT):
+                            # Native 0x433870 maps the physics matrix into the render cache.
+                            visual_pose = tuple(-value if i in (2, 5, 8, 9, 10) else value
+                                                for i, value in enumerate(pose))
+                            _write_data(handle, visual + 0x1C, pack("<12f", *visual_pose))
+                    except OSError:
+                        continue
+                    applied += 1
+        for event in notices:
+            if event[1] == TIRE_PUNCTURE:
+                continue
+            if event[1] == POLICE_RADIO:
+                if playing:
+                    _, _, _, bank, offset, clip, starts_at, age = event
+                    if age <= RADIO_MAX_AGE_MS:
+                        play_at = starts_at if self.sync.hosting else self.sync.radio_play_at(starts_at, now)
+                        self.radio_queue.append((now + (RADIO_MAX_AGE_MS - age) / 1000,
+                                                 bank, offset, clip, play_at))
+                continue
+            self._display_sync_event(event, now)
+            if playing and not self.sync.hosting and event[1] in PROJECTILE_EVENTS:
+                shake_at = self._accept_projectile_effect(event, now)
+                if shake_at is not None:
+                    self._queue_projectile_shake(handle, base, shake_at)
+        # A buffered launch must not delay an impact or a puncture that is ready now.
+        if len(self.projectile_effects) > 1:
+            self.projectile_effects = deque(sorted(self.projectile_effects, key=lambda row: row[0]),
+                                            maxlen=self.projectile_effects.maxlen)
+        while self.projectile_hits and self.projectile_hits[0][0] <= now:
+            _, deadline, target, delta = self.projectile_hits.popleft()
+            if now <= deadline:
+                self._apply_projectile_impulse(handle, base, world, target, delta)
+        if self.vehicle_render_poses:
+            for call, after in VEHICLE_RENDER_CALLS.items():
+                if base + after not in self.armed:
+                    self._arm(handle, base, call)
+        if self.paired_pursuit:
+            replicas = tuple(sorted((*self.remote_patrols, *self.remote_spikes, *self.remote_helicopters)))
+            if replicas != self.last_pursuit_replicas:
+                self.last_pursuit_replicas = replicas
+                with self.report.open("a", encoding="utf-8") as file:
+                    file.write(json.dumps({"probe": "lan_pursuit_replicas", "host": self.sync.hosting,
+                                           "patrols": sorted(self.remote_patrols),
+                                           "spikes": sorted(self.remote_spikes),
+                                           "helicopters": sorted(self.remote_helicopters)}) + "\n")
+        if frames:
+            self.sync_applied_count = applied
+        if applied:
+            self.sync_last_pose = now
+        status = self._sync_status(now)
+        if status != self.last_sync_status:
+            self.last_sync_status = status
+            with self.report.open("a", encoding="utf-8") as file:
+                file.write(json.dumps({"probe": "lan_sync_status", "status": status}) + "\n")
+        if not self.sync.hosting and self.sync.snapshot_count and now >= self.sync_metrics_at:
+            self.sync_metrics_at = now + 5.0
+            buffer = self.sync.pose_buffer
+            with self.report.open("a", encoding="utf-8") as file:
+                file.write(json.dumps({
+                    "probe": "lan_sync_quality",
+                    "received_snapshots": self.sync.snapshot_count,
+                    "skipped_sequences": self.sync.skipped_sequences,
+                    "stale_packets": self.sync.stale_packets,
+                    "event_gaps": self.sync.event_gaps,
+                    "event_seen": self.sync.event_seen,
+                    "event_duplicates": self.sync.event_duplicates,
+                    "jitter_ms": round(buffer.jitter * 1000),
+                    "playback_delay_ms": round(PLAYBACK_DELAY * 1000),
+                    "pose_capture_age_ms": max(0, round((self.sync.pose_host_time(now) - self.sync.last_capture) * 1000)),
+                    "remote_poses": len(buffer.samples[-1][1]) if buffer.samples else 0,
+                    "applied_poses": self.sync_applied_count,
+                    "max_traffic_correction_m": round(self.traffic_correction_max, 2),
+                    "physical_patrol_slots": sorted(self.remote_patrols),
+                    "matched_hazard_slots": hazard_matches,
+                    "host_hazard_slots": [slot for slot, kind, _, _ in frames
+                                          if kind in (SPIKE_OBJECT, HELICOPTER_OBJECT, PROJECTILE_OBJECT)],
+                }) + "\n")
+            self.traffic_correction_max = 0.0
+        if not self.sync_reported and (applied or self.sync.peers):
+            self.sync_reported = True
+            with self.report.open("a", encoding="utf-8") as file:
+                file.write(json.dumps({"probe": "lan_sync_active", "applied_poses": applied,
+                                       "peer_count": len(self.sync.peers)}) + "\n")
+        return action or seed_action
+
+    @staticmethod
+    def _projectile_velocity(handle, body: int):
+        words = read_words(handle, body + 0xC, 5) if body else None
+        return unpack("<5f", pack("<5I", *words)) if words is not None else ()
+
+    def _accept_projectile_effect(self, event, now: float):
+        _, kind, target, x, y, z, *detail = event
+        age = self.sync.event_age_ms(detail[-2], detail[-1], now)
+        if age > LIVE_EFFECT_MS:
+            return
+        position = (x, y, z)
+        deadline = now + (LIVE_EFFECT_MS - age) / 1000
+        # Keep launch and burst at the same host time on the buffered world timeline.
+        ready = now + max(0., PLAYBACK_DELAY - age / 1000)
+        if kind == PROJECTILE_LAUNCH:
+            self.projectile_effects.append((ready, deadline, "sound", 0x32, position))
+            return
+        dx, dy, dz, effects, _, _ = detail
+        if target != UNKNOWN_PLAYER and any((dx, dy, dz)):
+            self.projectile_hits.append((now, deadline, target, (dx, dy, dz)))
+        if effects:
+            self.projectile_effects.append((ready, deadline, "sound", 0x31, position))
+            for particle in (0x10, 0x12):
+                self.projectile_effects.append((ready, deadline, "particles", particle, position))
+            return ready
+
+    def _queue_projectile_shake(self, handle, base: int, starts_at: float) -> None:
+        self.projectile_shakes.append(starts_at)
+        # One of the probes can already be waiting to rearm the other.
+        if base + CAMERA_MATRIX_NEXT not in self.armed:
+            self._arm(handle, base, CAMERA_MATRIX_READY)
+
+    def _prune_projectile_shakes(self, now: float) -> None:
+        self.projectile_shakes = deque(
+            (start for start in self.projectile_shakes if now - start < IMPACT_SHAKE_SECONDS),
+            maxlen=self.projectile_shakes.maxlen,
+        )
+
+    def _apply_projectile_shake(self, handle, base: int, ebp: int, now: float) -> None:
+        caller, viewport = read_words(handle, ebp + 4, 2) or (0, 0)
+        if caller - base not in MAIN_VIEW_RETURN or not viewport:
+            return
+        if read_words(handle, base + MAIN_VIEWPORT, 1) != (viewport,):
+            return
+        horizontal = vertical = 0.0
+        for start in self.projectile_shakes:
+            elapsed = now - start
+            if 0 <= elapsed < IMPACT_SHAKE_SECONDS:
+                strength = (1 - elapsed / IMPACT_SHAKE_SECONDS) ** 2
+                horizontal += 0.30 * strength * cos(tau * 12 * elapsed)
+                vertical += 0.18 * strength * sin(tau * 17 * elapsed + tau / 8)
+        if not (horizontal or vertical):
+            return
+        # The main view reads this temporary matrix just after the breakpoint.
+        # Its camera-space translation is at +0x30, with no change to the rig.
+        words = read_words(handle, ebp - 0x10, 2)
+        if words is None:
+            return
+        x, y = unpack("<2f", pack("<2I", *words))
+        if not all(isfinite(value) and abs(value) <= 100_000 for value in (x, y)):
+            return
+        try:
+            _write_data(handle, ebp - 0x10, pack("<2f", x + min(0.35, max(-0.35, horizontal)),
+                                                 y + min(0.22, max(-0.22, vertical))))
+        except OSError:
+            return
+
+    def _apply_projectile_impulse(self, handle, base, world, target, delta):
+        # The stock LAN protocol carries the resulting motion from the driver.
+        # Spectators must not write a second impulse onto a remote car.
+        guest = self._active_lan_guest(handle, base)
+        if not guest or guest[2] != target:
+            return
+        actor, = read_words(handle, world + 0x14 + target * 4, 1) or (0,)
+        body, slot = (read_words(handle, actor + 0x6E8, 2) if actor else None) or (0, -1)
+        velocity = self._projectile_velocity(handle, body)
+        if slot != target or not velocity or not all(isfinite(v) for v in velocity):
+            return
+        a, b, c, d, e = velocity
+        x, y, z = delta
+        try:
+            _write_data(handle, body + 0xC, pack("<5f", a + x, b, c + y, d, e + z))
+        except OSError:
+            return
+
+    def _publish_projectile(self, handle, base: int, kind, target, values):
+        if all(isfinite(v) and abs(v) <= 100_000 for v in values[:3]):
+            now = monotonic()
+            self.sync.note_timed(kind, target, values, now)
+            self._display_sync_event(self.sync.events[-1], now)
+            if kind == PROJECTILE_IMPACT and values[6]:
+                self._queue_projectile_shake(handle, base, now)
+
+    def _capture_spike_contact(self, handle, base: int, context: Wow64Context) -> None:
+        self._arm(handle, base, SPIKE_CONTACT_NEXT)
+        actor = context.edi
+        wheels = context.eax & 15
+        body, slot = (read_words(handle, actor + 0x6E8, 2) if actor else None) or (0, 0xFFFFFFFF)
+        if not body or not 0 <= slot < 24 or not wheels:
+            return
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        world, config = (read_words(handle, state + 0x44, 2) if state else None) or (0, 0)
+        if (not world or config != self.sync_config
+                or read_words(handle, world + 0x14 + 4 * slot, 1) != (actor,)):
+            return
+        network, = read_words(handle, state + 0x68, 1) or (0,)
+        phase, = (read_words(handle, network + 8, 1) if network else None) or (0,)
+        if phase & 0xFFFF != 5:
+            return
+        if self.sync.hosting:
+            if any(owner == slot for _, owner in self.sync.peer_tire_slots.values()):
+                context.eip = base + SPIKE_CONTACT_NEXT
+                return
+        elif slot != self.sync.tire_slot:
+            received = self.sync.last_received
+            if received is not None and monotonic() - received < SESSION_TIMEOUT:
+                context.eip = base + SPIKE_CONTACT_NEXT
+            return
+        before = self.sync.event_number
+        now = monotonic()
+        self.sync.note_tires(slot, wheels, now)
+        if self.sync.hosting and self.sync.event_number > before:
+            self._display_sync_event(self.sync.events[-1], now)
+
+    def _sync_tires(self, handle, base: int, world: int, now: float) -> None:
+        masks = self.sync.tire_masks
+        self.puncture_sounds = {key: deadline for key, deadline in self.puncture_sounds.items()
+                                if deadline >= now}
+        if not any(masks):
+            return
+        for slot, mask in enumerate(masks):
+            if not mask:
+                continue
+            actor, = read_words(handle, world + 0x14 + slot * 4, 1) or (0,)
+            if not actor or self.tire_state.get(slot) == (actor, mask):
+                continue
+            body, actual = read_words(handle, actor + 0x6E8, 2) or (0, 0xFFFFFFFF)
+            if not body or actual != slot:
+                continue
+            wheel_state = read_words(handle, actor + TIRE_STATE_OFFSET, 2)
+            if wheel_state is None:
+                continue
+            flags, stamp = wheel_state
+            additions = mask & ~flags
+            if additions:
+                if not flags & 0xFF:
+                    clock = read_words(handle, base + RACE_CLOCK, 1)
+                    if clock is None:
+                        continue
+                    stamp = clock[0]
+                try:
+                    # This is the state updated by 0x429070 and read by the stock wheel physics.
+                    _write_data(handle, actor + TIRE_STATE_OFFSET, pack("<2I", flags | mask, stamp))
+                except OSError:
+                    continue
+                new_wheels = additions & sum(bit for wheel_slot, bit in self.puncture_sounds
+                                             if wheel_slot == slot)
+                if new_wheels:
+                    self._queue_tire_sound(handle, actor, body, now, new_wheels)
+            for wheel in range(4):
+                bit = 1 << wheel
+                if mask & bit:
+                    self.puncture_sounds.pop((slot, bit), None)
+            self.tire_state[slot] = actor, mask
+            with self.report.open("a", encoding="utf-8") as file:
+                file.write(json.dumps({"probe": "lan_spike_tires", "slot": slot,
+                                       "wheel_mask": mask, "applied": additions}) + "\n")
+
+    def _queue_tire_sound(self, handle, actor: int, body: int, now: float, wheels: int) -> None:
+        source = read_words(handle, actor + 0xC58, 3)
+        position = read_words(handle, body + 0x2A8, 3)
+        if source is None or position is None:
+            return
+        words = (*source, *position)
+        if not all(isfinite(x) and abs(x) <= 100_000 for x in unpack("<6f", pack("<6I", *words))):
+            return
+        for _ in range(wheels.bit_count()):
+            self.projectile_effects.append((now, now + 0.35, "tire", 0, words))
+
+    def _restore_flat_wheel_nodes(self, handle, pose_buffer: int) -> None:
+        for address, (buffer, original, applied) in tuple(self.flat_visual_restore.items()):
+            if buffer == pose_buffer and read_words(handle, address, len(applied)) == applied:
+                try:
+                    _write_data(handle, address, pack(f"<{len(original)}I", *original))
+                except OSError:
+                    continue
+            self.flat_visual_restore.pop(address)
+
+    def _begin_flat_wheel_visual(self, handle, base: int, tid: int, context: Wow64Context) -> None:
+        pose_buffer, = read_words(handle, base + SKELETON_POSE_BUFFER, 1) or (0,)
+        self._restore_flat_wheel_nodes(handle, pose_buffer)
+        if not any(self.visual_tire_masks) or not self.wheel_fx_world:
+            return
+        actor, = (read_words(handle, context.ecx + 4, 1) if context.ecx else None) or (0,)
+        body, slot = (read_words(handle, actor + 0x6E8, 2) if actor else None) or (0, 0xFFFFFFFF)
+        self.flat_visual_pending = None
+        if (pose_buffer and body and slot < 24 and self.visual_tire_masks[slot]
+                and read_words(handle, self.wheel_fx_world + 0x14 + slot * 4, 1) == (actor,)):
+            self.flat_visual_pending = tid, context.ecx, pose_buffer, self.visual_tire_masks[slot]
+        self._arm(handle, base, WHEEL_VISUAL_READY)
+
+    def _finish_flat_wheel_visual(self, handle, base: int, tid: int, context: Wow64Context) -> None:
+        pending, self.flat_visual_pending = self.flat_visual_pending, None
+        if not pending or pending[:2] != (tid, context.esi):
+            return
+        _, _, pose_buffer, mask = pending
+        if read_words(handle, base + SKELETON_POSE_BUFFER, 1) != (pose_buffer,):
+            return
+        nodes = read_words(handle, context.ebp - 0x30, 8)
+        if nodes is None:
+            return
+        for index, wheel in enumerate(WHEEL_NODE_ORDER):
+            if mask & (1 << wheel):
+                # Translate the separate brake mesh with the hub and retain its shape.
+                self._apply_flat_wheel_node(handle, pose_buffer, nodes[index], True)
+                self._apply_flat_wheel_node(handle, pose_buffer, nodes[index + 4], False)
+
+    def _apply_flat_wheel_node(self, handle, pose_buffer: int, node: int, is_wheel: bool) -> None:
+        offset = node - pose_buffer
+        if not 0 < offset < SKELETON_NODE_SIZE * 128 or offset % SKELETON_NODE_SIZE:
+            return
+        # The 0x30-byte EAGL node stores scale, quaternion and translation.
+        # The renderer consumes this scratch pose after the wheel update returns.
+        if is_wheel:
+            self._patch_visual_floats(handle, pose_buffer, node, FLAT_WHEEL_SCALE)
+        self._patch_visual_floats(handle, pose_buffer, node + 0x24, None)
+
+    def _patch_visual_floats(self, handle, pose_buffer: int, address: int, factors) -> None:
+        count = len(factors) if factors is not None else 1
+        original = read_words(handle, address, count)
+        if original is None or address in self.flat_visual_restore:
+            return
+        values = unpack(f"<{count}f", pack(f"<{count}I", *original))
+        if factors is not None:
+            if not all(isfinite(x) and 0.1 <= abs(x) <= 4 for x in values):
+                return
+            result = tuple(x * factor for x, factor in zip(values, factors))
+        else:
+            if not isfinite(values[0]) or abs(values[0]) > 10:
+                return
+            result = (values[0] - FLAT_WHEEL_DROP,)
+        blob = pack(f"<{count}f", *result)
+        try:
+            _write_data(handle, address, blob)
+        except OSError:
+            return
+        self.flat_visual_restore[address] = pose_buffer, original, unpack(f"<{count}I", blob)
+
+    def _capture_flat_tire_effect(self, handle, base: int, context: Wow64Context) -> None:
+        self._arm(handle, base, FLAT_TIRE_SPARK_NEXT)
+        world = self.wheel_fx_world
+        if not world or not self.sync:
+            return
+        now = monotonic()
+        if self.sync.hosting:
+            if not self.sync.peers:
+                return
+        elif self.sync.last_received is None or now - self.sync.last_received >= SESSION_TIMEOUT:
+            return
+        actor, wheel = context.ecx, context.edi
+        body, slot = (read_words(handle, actor + 0x6E8, 2) if actor else None) or (0, 0xFFFFFFFF)
+        if (actor != context.esi or not body or not 0 <= slot < 24 or not 0 <= wheel < 4
+                or read_words(handle, world + 0x14 + 4 * slot, 1) != (actor,)):
+            return
+        if self.sync.hosting:
+            owned = all(other != slot for _, other in self.sync.peer_tire_slots.values())
+        else:
+            owned = slot == self.sync.tire_slot
+        if owned:
+            key = slot * 4 + wheel
+            if now - self.wheel_fx_at.get(key, float("-inf")) >= WHEEL_FX_INTERVAL:
+                args = read_words(handle, context.esp, 3)
+                words = read_words(handle, args[0], 3) if args and args[0] else None
+                if not words:
+                    return
+                position = unpack("<3f", pack("<3I", *words))
+                intensity, = unpack("<f", pack("<I", args[1]))
+                if not isfinite(intensity) or any(not isfinite(p) or abs(p) > 100_000 for p in position):
+                    return
+                strength = max(1, min(100, round(intensity * 100)))
+                self.wheel_fx_at[key] = now
+                self.wheel_fx_playback.append((now, (key, strength, *position)))
+                height = self._skid_height(handle, actor, wheel, position)
+                self.sync.note_wheel_effect(key, strength, position, now, height)
+        # 0x41F500 is a thiscall with RET 12. Replay shares the sampled origin.
+        context.esp += 12
+        context.eip = base + FLAT_TIRE_SPARK_NEXT
+
+    @staticmethod
+    def _skid_height(handle, actor: int, wheel: int, position) -> int:
+        contact = actor + 0x7CC + wheel * 0x128
+        surface, = read_words(handle, contact + 0x4C, 1) or (0xFFFFFFFF,)
+        if ((surface >> 16) & 31) not in PAVED_WHEEL_SURFACES:
+            return NO_SKID_HEIGHT
+        words = read_words(handle, contact, 19)
+        if not words or not words[6]:
+            return NO_SKID_HEIGHT
+        values = unpack("<19f", pack("<19I", *words))
+        ax, ay, az, nx, ny, nz = values[:6]
+        corners = [(values[i], values[i + 2]) for i in (7, 10, 13, 16)]
+        if (not all(isfinite(v) and abs(v) <= 100_002 for v in values[:6])
+                or abs(ny) < 0.1
+                or any(not isfinite(v) or abs(v) > 100_002 for pair in corners for v in pair)):
+            return NO_SKID_HEIGHT
+        x, y, visual_z = position
+        z = -visual_z
+        edges = [(bx - ax) * (z - az) - (bz - az) * (x - ax)
+                 for (ax, az), (bx, bz) in zip(corners, corners[1:] + corners[:1])]
+        area = sum(ax * bz - az * bx
+                   for (ax, az), (bx, bz) in zip(corners, corners[1:] + corners[:1]))
+        if abs(area) < 0.001 or (min(edges) < -0.02 and max(edges) > 0.02):
+            return NO_SKID_HEIGHT
+        pavement_y = ay - ((x - ax) * nx + (z - az) * nz) / ny
+        correction = round((pavement_y - y) * 1000)
+        return correction if -1500 <= correction <= 1500 else NO_SKID_HEIGHT
+
+    def _next_skid_track(self, handle, base, address, tid, context):
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        manager, = (read_words(handle, state + 0x74, 1) if state else None) or (0,)
+        graphics, = (read_words(handle, state + 0x8C, 1) if state else None) or (0,)
+        settings, = (read_words(handle, graphics + 4, 1) if graphics else None) or (0,)
+        if not manager or not settings >> 24:
+            return context
+        key, points = self.sync.skid_tracks.popleft()
+        action = NATIVE_SKID_CREATE, manager, (), None, ("skid_create", manager, 0, (key, points))
+        return self._invoke_hazard(handle, base, address, tid, context, action)
+
+    def _append_skid(self, handle, base, address, tid, context, manager, trail, key, points):
+        frame = context.esp - 48
+        data = pack("<3I4fIf3f", address, trail, frame + 36, 0., 0., 0.,
+                    0.24, 1, 0.66, *points[0])
+        completion = ("skid_append", manager, trail, (key, points[1:]))
+        result = self._invoke_wheel_fx(handle, base, tid, context, NATIVE_SKID_APPEND,
+                                       frame, data, manager, completion)
+        if result is context:
+            self._close_skid(handle, trail)
+        return result
+
+    @staticmethod
+    def _close_skid(handle, trail: int) -> None:
+        try:
+            # 0x4CE340 only sets this closed flag on the native trail.
+            _write_data(handle, trail + 0x48, b"\x01")
+        except OSError:
+            return
+
+    def _next_wheel_effect(self, handle, base, address, tid, context):
+        now = monotonic()
+        for entry in tuple(self.wheel_fx_playback):
+            ready, row = entry
+            if now < ready:
+                continue
+            self.wheel_fx_playback.remove(entry)
+            if now - ready > WHEEL_FX_MAX_AGE:
+                continue
+            slot, wheel = divmod(row[0], 4)
+            actor, = read_words(handle, self.wheel_fx_world + 0x14 + 4 * slot, 1) or (0,)
+            if not actor:
+                continue
+            body, actual = read_words(handle, actor + 0x6E8, 2) or (0, 0xFFFFFFFF)
+            flags, = read_words(handle, actor + TIRE_STATE_OFFSET, 1) or (0,)
+            if not body or actual != slot or not flags & (1 << wheel):
+                continue
+            _, strength, *position = row
+            frame = context.esp - 40
+            data = pack("<2IfI6f", address, frame + 16, strength / 100, frame + 28,
+                        *position, 0., 1., 0.)
+            followup = ("wheel_smoke", 0, 0, (strength, position))
+            return self._invoke_wheel_fx(handle, base, tid, context, FLAT_TIRE_SPARKS,
+                                         frame, data, actor, followup)
+        return context
+
+    def _invoke_wheel_fx(self, handle, base, tid, context, routine, frame, data, actor, completion):
+        try:
+            _write_data(handle, frame, data)
+        except OSError:
+            return context
+        self._arm(handle, base, LAN_CLIENT_TICK)
+        self.hazard_call = tid, context, completion
+        next_context = Wow64Context.from_buffer_copy(bytes(context))
+        next_context.esp = frame
+        next_context.ecx = actor
+        next_context.eip = base + routine
+        return next_context
+
+    def _radio_bank(self, handle, base: int, index: int):
+        if not 0 <= index < RADIO_BANK_COUNT:
+            return
+        entry = base + SPEECH_BANK_TABLE + index * SPEECH_BANK_STRIDE
+        words = read_words(handle, entry, SPEECH_BANK_STRIDE // 4)
+        if words is None or words[0] == 0xFFFFFFFF or not words[21]:
+            return
+        path = PureWindowsPath(pack("<20I", *words[1:21]).split(b"\0", 1)[0].decode("ascii", "ignore"))
+        if path.name.casefold() in POLICE_ARCHIVES and len(path.parts) >= 2:
+            return words[0], path, words[-1]
+
+    def _radio_clip(self, path: PureWindowsPath, start: int, offset: int) -> int | None:
+        if self.game_dir is None:
+            return
+        language = path.parent.name.casefold()
+        if not language.isascii() or not language.isalpha():
+            return
+        archive = self.game_dir / "audio" / "speech" / language / path.name
+        try:
+            with archive.open("rb") as file:
+                if archive not in self.radio_archives:
+                    header = file.read(16)
+                    if len(header) != 16 or header[:4] not in (b"BIGF", b"BIG4"):
+                        return
+                    count, end = unpack(">II", header[8:])
+                    if not 0 < count <= 4096 or not 16 <= end <= 1_000_000:
+                        return
+                    directory = file.read(end - 16)
+                    entries = {}
+                    cursor = 0
+                    for _ in range(count):
+                        if cursor + 8 > len(directory):
+                            return
+                        member_start, size = unpack(">II", directory[cursor:cursor + 8])
+                        end_name = directory.find(b"\0", cursor + 8)
+                        if end_name < 0:
+                            return
+                        name = directory[cursor + 8:end_name].lower()
+                        if name.endswith(b".dat"):
+                            entries[member_start] = name, size
+                        cursor = end_name + 1
+                    self.radio_archives[archive] = entries
+                member = self.radio_archives[archive].get(start)
+                if member is None or offset < 0 or offset + 8 > member[1]:
+                    return
+                name, size = member
+                file.seek(start + offset)
+                sample = file.read(min(1024, size - offset))
+                if len(sample) >= 8 and sample[:4] == b"SCHl":
+                    return crc32(language.encode("ascii") + b"/" + name + sample)
+        except OSError:
+            return
+
+    def _radio_sample_context(self, handle, base: int, tid: int, context: Wow64Context):
+        self._arm(handle, base, SPEECH_RETURN)
+        caller, _, offset = read_words(handle, context.ebp + 4, 3) or (0, 0, 0)
+        if caller != base + SPEECH_CALLBACK_RETURN:
+            return
+        bank = self._radio_bank(handle, base, context.eax)
+        if not bank:
+            return
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        if not state or read_words(handle, state + 0x48, 1) != (self.sync_config,):
+            return
+        network, = read_words(handle, state + 0x68, 1) or (0,)
+        phase, = (read_words(handle, network + 8, 1) if network else None) or (0,)
+        if phase & 0xFFFF != 5:
+            return
+        _, path, start = bank
+        clip = self._radio_clip(path, start, offset)
+        if clip is None:
+            return
+        if not self.sync.hosting:
+            received = self.sync.last_received
+            now = monotonic()
+            if received is not None and now - received < SESSION_TIMEOUT:
+                if self.sync.offer_guest_radio((context.eax, offset, clip), now):
+                    context.eip = base + SPEECH_EPILOGUE
+                    self._log_radio("offered", context.eax, offset, clip)
+            return
+        speech, = read_words(handle, state + 0x54, 1) or (0,)
+        now = monotonic()
+        planned = self._hold_radio_channel(handle, base, speech, now + RADIO_LEAD) if self.sync.peers else None
+        self.radio_pending = tid, context.ebp, (context.eax, offset, clip), planned
+        self._arm(handle, base, SPEECH_STREAM_STARTED)
+
+    def _radio_started(self, handle, base: int, tid: int, context: Wow64Context) -> None:
+        pending, self.radio_pending = self.radio_pending, None
+        if (self.sync is None or not self.sync.hosting or not pending
+                or pending[:2] != (tid, context.ebp)):
+            return
+        _, _, sample, planned = pending
+        now = monotonic()
+        start = now
+        if planned:
+            key, release = planned
+            if context.eax == key[1]:
+                start = max(now, release)
+            else:
+                self.radio_holds.pop(key, None)
+        if context.eax >= 0x80000000:
+            return
+        self.sync.note_timed(POLICE_RADIO, UNKNOWN_PLAYER, sample, start)
+        self._sync_tick(handle, base)
+        self._log_radio("scheduled" if planned and start > now else "sent", *sample)
+
+    def _hold_radio_channel(self, handle, base: int, speech: int, release: float):
+        if not speech or release <= monotonic():
+            return
+        channel_id, = read_words(handle, speech + 0x10, 1) or (0xFFFFFFFF,)
+        channels, = read_words(handle, base + AUDIO_CHANNEL_COUNT, 1) or (0,)
+        if not 0 <= channel_id < (channels & 0xFF):
+            return
+        channel, = read_words(handle, base + AUDIO_CHANNEL_TABLE + channel_id * 4, 1) or (0,)
+        generation, = (read_words(handle, channel + 0xC, 1) if channel else None) or (0x80000000,)
+        if generation & 0x800000FF:
+            return
+        following = generation + 0x100
+        handle_id = (following if following < 0x80000000 else 0) | channel_id
+        key = channel, handle_id
+        self.radio_holds[key] = release
+        if base + RADIO_CHANNEL_NEXT not in self.armed:
+            self._arm(handle, base, RADIO_CHANNEL_SERVICE)
+        return key, release
+
+    def _service_radio_channel(self, handle, base: int, context: Wow64Context):
+        now = monotonic()
+        self.radio_holds = {key: release for key, release in self.radio_holds.items() if now < release}
+        if not self.radio_holds:
+            return
+        self._arm(handle, base, RADIO_CHANNEL_NEXT)
+        channel = context.ebp
+        if not any(key[0] == channel for key in self.radio_holds):
+            return
+        active, = read_words(handle, channel + 0x11C, 1) or (0,)
+        # The sound worker resolves the next SCHl descriptor from this link.
+        address = active or channel + 0x104
+        following, = read_words(handle, address, 1) or (0,)
+        stream, = (read_words(handle, following + 0xC, 1) if following else None) or (0xFFFFFFFF,)
+        if (channel, stream) in self.radio_holds:
+            context.eip = base + RADIO_CHANNEL_NEXT
+
+    def _next_radio_sample(self, handle, base: int):
+        now = monotonic()
+        while self.radio_queue:
+            deadline, index, offset, clip, play_at = self.radio_queue.popleft()
+            if now > deadline:
+                continue
+            bank = self._radio_bank(handle, base, index)
+            if not bank:
+                self._log_radio("unavailable", index, offset, clip)
+                continue
+            handle_id, path, start = bank
+            if self._radio_clip(path, start, offset) != clip:
+                self._log_radio("different_clip", index, offset, clip)
+                continue
+            state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+            speech, = (read_words(handle, state + 0x54, 1) if state else None) or (0,)
+            if speech and read_words(handle, speech + 0x14, 1) not in (None, (0,)):
+                planned = self._hold_radio_channel(handle, base, speech, play_at)
+                return PLAY_SPEECH, speech, (handle_id, offset, 0), None, ("radio", index, offset, (clip, planned))
+
+    def _log_radio(self, status, bank, offset, clip):
+        with self.report.open("a", encoding="utf-8") as file:
+            file.write(json.dumps({"probe": "lan_police_radio", "status": status, "bank": bank,
+                                   "sample_offset": offset, "sample_crc": clip}) + "\n")
+
+    def _stock_grid_positions(self, handle, world: int,
+                              indices: tuple[int, ...] = (STOCK_HOST_GRID, *STOCK_BOT_GRID)) -> dict:
+        positions = {}
+        for index in indices:
+            point = read_words(handle, world + GRID_POSITION_OFFSET + index * 12, 3)
+            if point is None:
+                return {}
+            xyz = unpack("<3f", pack("<3I", *point))
+            if not all(map(isfinite, xyz)) or not any(xyz) or xyz in positions.values():
+                return {}
+            positions[index] = xyz
+        return positions
+
+    def _police_spawn_result(self, handle, base: int, manager: int, entry: int) -> dict:
+        group, count, entries = read_words(handle, manager + 4, 3) or (0, 0, 0)
+        if group != 1 or not entries or not entries <= entry < entries + count * 0x28:
+            return {}
+        index, remainder = divmod(entry - entries, 0x28)
+        if remainder:
+            return {}
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        if not state:
+            return {"track_spawn_index": index}
+        level, = read_words(handle, state + 0x18, 1) or (0,)
+        result = {"track_spawn_index": index, "track_group": group, "available_points": count}
+        if not level:
+            return result
+        records, = read_words(handle, level + 0x58, 1) or (0,)
+        point = read_words(handle, records + index * 0x24, 3) if records else None
+        if point is not None:
+            xyz = unpack("<3f", pack("<3I", *point))
+            if all(map(isfinite, xyz)):
+                result["track_position_xyz"] = xyz
+        return result
+
+    def _local_lan_result(self, handle, base: int) -> dict:
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        if not state:
+            return {}
+        config, = read_words(handle, state + 0x48, 1) or (0,)
+        race_manager, = read_words(handle, state + 0x5C, 1) or (0,)
+        if not config or not race_manager or read_words(handle, config + 0x94, 2) != (5, 0):
+            return {}
+        if read_words(handle, config + 0xF8, 3) != (1, 0, 0):
+            return {}
+        race, = read_words(handle, race_manager + 4, 1) or (0,)
+        if not race or read_words(handle, race, 1) != (base + LAN_RACE_VTABLE,):
+            return {}
+        result = read_words(handle, race + 0x248 + 0x370, 1)
+        if result is None:
+            return {}
+        place, = result
+        if place >= 0x80000000:
+            place -= 0x100000000
+        return {"finish_place": place, "classified_as_finished": place > 0,
+                "busted_seen": self.busted}
+
+    def _pending_lan_finish(self, handle, base: int, state: int, race: int) -> tuple[int, ...]:
+        if not self.shared_racers or read_words(handle, race, 1) != (base + LAN_RACE_VTABLE,):
+            return ()
+        config, = read_words(handle, state + 0x48, 1) or (0,)
+        expected_config, count = self.shared_racers
+        if config != expected_config or read_words(handle, config + 0x94, 2) != (5, 0):
+            return ()
+        finished = False
+        pending = []
+        for slot in range(count):
+            row = read_words(handle, config + 0xF8 + slot * 0x54, 3)
+            if row is None:
+                return ()
+            if row[2] or not (row[0] or row[1]):
+                continue
+            record = race + 0x248 + slot * 0x3DC
+            places = read_words(handle, record + 0x370, 2)
+            flags = read_words(handle, record + 0x3AC, 1)
+            if places is None or flags is None:
+                return ()
+            finish, finish_time = places
+            if 0 < finish < 0x80000000:
+                finished = True
+            elif (flags[0] & 0xFFFFFF) == 0 and finish_time >= 0x80000000:
+                pending.append(slot)
+        return tuple(pending) if finished else ()
+
+    def _active_lan_guest(self, handle, base: int) -> tuple:
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        if not state:
+            return ()
+        config, = read_words(handle, state + 0x48, 1) or (0,)
+        network, server, client = read_words(handle, state + 0x68, 3) or (0, 0, 0)
+        if (not all((config, network, server, client))
+                or read_words(handle, config + 0x94, 2) != (5, 0)
+                or read_words(handle, server + 0x2C, 1) != (0,)
+                or read_words(handle, client + 0x44, 1) in (None, (0,))):
+            return ()
+        phase, = read_words(handle, network + 8, 1) or (0,)
+        identity, status = read_words(handle, client + 0x178, 2) or (0, 0)
+        slot = identity >> 16
+        if (phase & 0xFFFF) != 5 or (status & 0xFFFF) != 9 or slot >= LAN_MAX_HUMANS:
+            return ()
+        row = read_words(handle, config + 0xF8 + slot * 0x54, 3)
+        if row != (1, 0, 0):
+            return ()
+        manager, = read_words(handle, state + 0x5C, 1) or (0,)
+        race, = (read_words(handle, manager + 4, 1) if manager else None) or (0,)
+        if not race or read_words(handle, race, 1) != (base + LAN_RACE_VTABLE,):
+            return ()
+        return client, race + 0x248 + slot * 0x3DC, slot
+
+    def _before_vehicle_render(self, handle, visual: int) -> None:
+        body, = (read_words(handle, visual + 0x50, 1) if visual else None) or (0,)
+        entry = self.vehicle_render_poses.get(body)
+        if entry is None or monotonic() - entry[0] > 0.25:
+            return
+        pose = entry[1]
+        rotation = pose[3:]
+        inverse = (*rotation[0::3], *rotation[1::3], *rotation[2::3])
+        try:
+            _write_data(handle, body + 0x2A8, pack("<12f", *pose))
+            _write_data(handle, body + 0x48, pack("<9f", *inverse))
+        except OSError:
+            return
+
+    def _invoke_hazard(self, handle, base, address, tid, context, action):
+        routine, native, args, pose, completion = action
+        if pose is None:
+            frame = context.esp - 4 * (1 + len(args))
+            data = pack(f"<{1 + len(args)}I", address, *args)
+        else:
+            # Put the two argument arrays above the synthetic return frame.
+            array_offset = 4 * (3 + len(args))
+            frame = context.esp - array_offset - 48
+            xyz = frame + array_offset
+            data = pack(f"<{3 + len(args)}I12f", address, xyz, xyz + 12, *args, *pose)
+        try:
+            _write_data(handle, frame, data)
+        except OSError:
+            return context
+        self._arm(handle, base, LAN_CLIENT_TICK)
+        self.hazard_call = tid, context, completion
+        placement = Wow64Context.from_buffer_copy(bytes(context))
+        placement.esp = frame
+        placement.ecx = native
+        placement.eip = base + routine
+        return placement
+
+    def _play_projectile_effect(self, handle, base, address, tid, context):
+        now = monotonic()
+        while self.projectile_effects and self.projectile_effects[0][0] <= now:
+            _, deadline, effect, kind, position = self.projectile_effects.popleft()
+            if now > deadline:
+                continue
+            if effect == "tire":
+                routine = TIRE_POP_SOUND
+                data = pack("<13I", address, 0xA04, 0, 4, 0x19, 0x7F, 0x7F, *position)
+                frame = context.esp - len(data)
+            elif effect == "sound":
+                routine = PROJECTILE_SOUND
+                data = pack("<I3f2I", address, *position, kind, 100)
+                frame = context.esp - len(data)
+            else:
+                routine = PROJECTILE_PARTICLES
+                frame = context.esp - 56
+                data = pack("<8I6f", address, frame + 32, frame + 44, kind, 0x3F800000,
+                            base + 0x2653FC, 0, 0, *position, 0., 1., 0.)
+            try:
+                _write_data(handle, frame, data)
+            except OSError:
+                return context
+            self._arm(handle, base, LAN_CLIENT_TICK)
+            self.hazard_call = tid, context, None
+            effect_context = Wow64Context.from_buffer_copy(bytes(context))
+            effect_context.esp = frame
+            effect_context.eip = base + routine
+            return effect_context
+        return context
+
+    def _lan_observer_context(self, handle, base: int, address: int, tid: int,
+                              context: Wow64Context) -> Wow64Context:
+        if address == base + LAN_CLIENT_TICK and self.hazard_call is not None:
+            call_tid, original, completion = self.hazard_call
+            if tid == call_tid:
+                self.hazard_call = None
+                if completion:
+                    kind, slot, native, detail = completion
+                    if kind == "spike":
+                        entry, pose = detail
+                        registered = dict(self._spike_pool(handle, base)).get(slot)
+                        if registered and registered[0] == native and registered[2]:
+                            self.remote_spikes[slot] = native, entry
+                            action = self._prepare_spike(handle, slot, registered, entry,
+                                                         pose, new=True)
+                            if action is not None:
+                                return self._invoke_hazard(handle, base, address, tid,
+                                                           original, action)
+                    elif kind == "skid_create":
+                        key, points = detail
+                        if context.eax:
+                            return self._append_skid(handle, base, address, tid, original,
+                                                     slot, context.eax, key, points)
+                    elif kind == "skid_append":
+                        key, remaining = detail
+                        if context.eax & 0xFF and remaining:
+                            return self._append_skid(handle, base, address, tid, original,
+                                                     slot, native, key, remaining)
+                        self._close_skid(handle, native)
+                    elif kind == "wheel_smoke":
+                        strength, position = detail
+                        frame = original.esp - 56
+                        data = pack("<4If3I6f", address, frame + 32, frame + 44, TIRE_SMOKE_EMITTER,
+                                    max(0.15, strength / 160), base + 0x2653FC, 0, 0,
+                                    *position, 0., 1., 0.)
+                        return self._invoke_wheel_fx(handle, base, tid, original, PROJECTILE_PARTICLES,
+                                                     frame, data, 0, None)
+                    elif kind == "unspike":
+                        self.remote_spikes.pop(slot, None)
+                    elif kind == "seed_patrol":
+                        entry, index, point, heading = detail
+                        if context.eax & 0xFF and read_words(handle, entry + 0x1C, 1) == (native,):
+                            self.patrol_seed_points[slot] = (point, heading)
+                            actor, = read_words(handle, native + 0x170, 1) or (0,)
+                            with self.report.open("a", encoding="utf-8") as file:
+                                file.write(json.dumps({"probe": "lan_moving_patrol", "slot": slot,
+                                                       "track_spawn_index": index, "position": point,
+                                                       "heading": heading}) + "\n")
+                            if actor:
+                                speed = unpack("<I", pack("<f", PATROL_START_SPEED))[0]
+                                action = (SET_CAR_FORWARD_SPEED, actor, (speed,), None, None)
+                                return self._invoke_hazard(handle, base, address, tid, original, action)
+                    elif kind == "patrol_place":
+                        flags, = read_words(handle, detail + 0x2D8, 1) or (0,)
+                        if not flags & 0xFF:
+                            action = SET_ACTOR_ENABLED, native, (1,), None, ("patrol_on", slot, native, detail)
+                            return self._invoke_hazard(handle, base, address, tid, original, action)
+                        self.remote_patrols[slot] = native
+                    elif kind == "patrol_on":
+                        flags, = read_words(handle, detail + 0x2D8, 1) or (0,)
+                        if flags & 0xFF:
+                            self.remote_patrols[slot] = native
+                    elif kind == "patrol_off":
+                        self.remote_patrols.pop(slot, None)
+                    elif kind == "roadblock":
+                        flags, = read_words(handle, native + 0xD4, 1) or (1,)
+                        if flags & 0xFF == 0:
+                            action = SET_ACTOR_ENABLED, native, (1,), None, ("roadblock_on", slot, native, 0)
+                            return self._invoke_hazard(handle, base, address, tid, original, action)
+                        self.placed_roadblock_cars[slot] = native
+                    elif kind == "projectile":
+                        self.remote_projectiles[slot] = native
+                    elif kind == "unprojectile":
+                        self.remote_projectiles.pop(slot, None)
+                    elif kind == "radio":
+                        clip, planned = detail
+                        if planned and context.eax != planned[0][1]:
+                            self.radio_holds.pop(planned[0], None)
+                        status = "replayed" if context.eax < 0x80000000 else "audio_error"
+                        self._log_radio(status, slot, native, clip)
+                    elif kind == "roadblock_on":
+                        self.placed_roadblock_cars[slot] = native
+                    elif kind in ("heli", "unheli"):
+                        try:
+                            reserved = 1 if kind == "heli" else 0
+                            _write_data(handle, native + 0x15C, bytes((reserved,)))
+                        except OSError:
+                            return original
+                        if reserved:
+                            self.remote_helicopters[slot] = native
+                        else:
+                            self.remote_helicopters.pop(slot, None)
+                return original
+        if self.observer_call is not None:
+            call_tid, original, slot = self.observer_call
+            if address == base + LAN_CLIENT_TICK and tid == call_tid:
+                self.observer_call = None
+                self.observer_ticks = 0
+                with self.report.open("a", encoding="utf-8") as file:
+                    file.write(json.dumps({"probe": "lan_observer_camera", "player_slot": slot,
+                                           "camera_switched": context.eax == 1}) + "\n")
+                return original
+        if address == base + LAN_CLIENT_TICK_NEXT:
+            if self.sync is not None or self.observer_ticks:
+                self._arm(handle, base, LAN_CLIENT_TICK)
+            return context
+
+        if self.sync is not None:
+            action = self._sync_tick(handle, base)
+            self._arm(handle, base, LAN_CLIENT_TICK_NEXT)
+            if action and not self.observer_ticks and self.hazard_call is None:
+                return self._invoke_hazard(handle, base, address, tid, context, action)
+            if not self.observer_ticks and self.hazard_call is None:
+                radio = self._next_radio_sample(handle, base) if self.radio_queue else None
+                if radio:
+                    return self._invoke_hazard(handle, base, address, tid, context, radio)
+                if self.projectile_effects and self.projectile_effects[0][0] <= monotonic():
+                    return self._play_projectile_effect(handle, base, address, tid, context)
+                now = monotonic()
+                if self.wheel_fx_world and self.sync.skid_tracks and now >= self.skid_render_at:
+                    self.skid_render_at = now + 0.05
+                    skid = self._next_skid_track(handle, base, address, tid, context)
+                    if skid is not context:
+                        return skid
+                if self.wheel_fx_world and self.wheel_fx_playback:
+                    return self._next_wheel_effect(handle, base, address, tid, context)
+
+        guest = self._active_lan_guest(handle, base)
+        if not guest or not self.observer_ticks or context.ebx != guest[0]:
+            return context
+        self.observer_ticks -= 1
+        client, record, slot = guest
+        finish, finish_time = read_words(handle, record + 0x370, 2) or (0, 0xFFFFFFFF)
+        flags, = read_words(handle, record + 0x3AC, 1) or (0,)
+        # The stock spectator routine recognizes these terminal states. Keep
+        # the race result under the game's control and only change the camera.
+        terminal = (flags & 0xFFFFFF) != 0 or finish_time < 0x80000000
+        if (finish == 0 or finish >= 0x80000000) and terminal:
+            try:
+                _write_data(handle, context.esp - 4, pack("<I", address))
+            except OSError:
+                return context
+            self._arm(handle, base, LAN_CLIENT_TICK)
+            self.observer_call = (tid, context, slot)
+            observer = Wow64Context.from_buffer_copy(bytes(context))
+            observer.esp -= 4
+            observer.ecx = client
+            observer.eip = base + LAN_OBSERVER_CAMERA
+            return observer
+        if self.observer_ticks:
+            self._arm(handle, base, LAN_CLIENT_TICK_NEXT)
+        else:
+            with self.report.open("a", encoding="utf-8") as file:
+                file.write(json.dumps({"probe": "lan_observer_camera", "player_slot": slot,
+                                       "status": "no native DNF state observed"}) + "\n")
+        return context
+
+    def _set_advanced_difficulty(self, handle, base: int) -> dict:
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        config, = (read_words(handle, state + 0x48, 1) if state else None) or (0,)
+        if not config or read_words(handle, config + 0x94, 2) != (5, 0):
+            return {}
+        previous = read_words(handle, config + 0xC0, 1)
+        if previous is None:
+            return {}
+        if previous != (ADVANCED_DIFFICULTY,):
+            _write_data(handle, config + 0xC0, pack("<I", ADVANCED_DIFFICULTY))
+        return {"difficulty": "Advanced", "previous_difficulty": previous[0]}
+
+    def _add_lan_police(self, handle, base: int, config: int, shared_rows: tuple = ()) -> dict:
+        race = read_words(handle, config + 0x94, 9)
+        if race is None or race[:2] != (5, 0):
+            return {"status": "skipped: expected a LAN Single Race"}
+        total, cops, humans, opponents = race[5:]
+        if shared_rows:
+            first_slot = len(shared_rows) + len(self.bot_rows)
+            valid_budget = (total, cops) == (first_slot, 0)
+            host = shared_rows[0]
+            car_ids = tuple(row[15] for row in shared_rows)
+        else:
+            first_slot = 1
+            valid_budget = (humans == 1 and opponents == 0 and cops in (0, LAN_POLICE_COUNT)
+                            and 1 + cops <= total <= 1 + cops + LAN_BOT_COUNT)
+            host = read_words(handle, config + 0xF8, 21)
+            if host is None or host[:3] != (1, 0, 0):
+                return {"status": "skipped: expected the local host in slot 0"}
+            car_ids = (host[15],)
+        if not valid_budget:
+            return {"status": "skipped: unexpected roster budget", "total": total,
+                    "cops": cops, "humans": humans, "opponents": opponents}
+        police_count = PAIRED_POLICE_COUNT if len(shared_rows) == 2 else LAN_POLICE_COUNT
+        patrol_count = PAIRED_PATROL_COUNT if len(shared_rows) == 2 else LAN_PATROL_COUNT
+        if first_slot + police_count > NATIVE_LAN_VEHICLE_BUDGET:
+            return {"status": "skipped: police roster exceeds native slots"}
+        host_class = CAR_CLASSES.get(host[15])
+        if host_class is None:
+            return {"status": "skipped: unknown host car class"}
+        police_class = max(2, host_class)
+        addresses = tuple(config + 0xF8 + (first_slot + index) * 0x54 for index in range(police_count))
+        existing = tuple(read_words(handle, address, 21) for address in addresses)
+        if any(row is None for row in existing):
+            return {"status": "skipped: unreadable police slots"}
+        if cops == police_count and all(
+                row[:4] == (0, 0, 1, int(index >= patrol_count)) and row[15] < 64
+                for index, row in enumerate(existing)):
+            self.police_rows = addresses
+            return {"status": "retained the game's police rows", "cop_count": cops,
+                    "car_selections": [row[15] for row in existing]}
+        if (total, cops) != (first_slot, 0) or any(
+                row[:3] != (0, 0, 0) and self.previous_police.get(address) != row
+                for address, row in zip(addresses, existing)):
+            return {"status": "skipped: a police slot belongs to the game"}
+        table = base + AI_PROTOTYPES
+        count, = read_words(handle, table + 0xB4, 1) or (0,)
+        prototypes = read_words(handle, table, count) if 0 < count <= 45 else ()
+        if not any(read_words(handle, pointer, 1) == (base + COP_PROTOTYPE_VTABLE,)
+                   for pointer in prototypes or () if pointer):
+            return {"status": "skipped: native cop prototype unavailable"}
+        setting = read_words(handle, config + 0xE8, 1)
+        if setting is None:
+            return {"status": "skipped: unreadable native police setting"}
+        candidates = POLICE_BY_CLASS[police_class]
+        rng = _lan_lineup_random(car_ids, b"police")
+        cars = rng.sample(candidates, min(police_count, len(candidates)))
+        cars.extend(rng.choice(candidates) for _ in range(police_count - len(cars)))
+        roster = b"".join(_native_police_row(car, index, patrol_count) for index, car in enumerate(cars))
+        _write_data(handle, addresses[0], roster)
+        try:
+            _write_data(handle, config + 0xE8, pack("<I", 1))
+            _write_data(handle, config + 0xA8, pack("<2I", first_slot + police_count, police_count))
+        except OSError:
+            _write_data(handle, addresses[0], b"".join(pack("<21I", *row) for row in existing))
+            _write_data(handle, config + 0xE8, pack("<I", setting[0]))
+            raise
+        self.police_rows = addresses
+        return {"status": "inserted native AI police", "cop_count": police_count,
+                "patrol_count": patrol_count, "reserve_count": police_count - patrol_count,
+                "car_selections": cars, "host_class": host_class, "police_class": police_class,
+                "previous_kCops": setting[0]}
+
+    def _set_lan_traffic(self, handle, config: int, native_slots: int) -> dict:
+        # 0xC8C9A consumes this count before allocating the vehicle list.
+        race = read_words(handle, config + 0x94, 10)
+        if race is None or race[:2] != (5, 0):
+            return {"status": "skipped: expected a LAN Single Race"}
+        expected_slots = native_slots + len(self.bot_rows)
+        if race[5] != expected_slots:
+            return {"status": "skipped: the roster includes another driver"}
+        count = min(LAN_TRAFFIC_COUNT, max(0, NATIVE_LAN_VEHICLE_BUDGET - expected_slots))
+        _write_data(handle, config + 0xB8, pack("<I", count))
+        return {"status": "enabled native traffic", "count": count}
+
+    def _add_lan_bots(self, handle, config: int, native_slots: int, stock_grid: bool = False) -> dict:
+        race = read_words(handle, config + 0x94, 8)
+        if race is None or race[:2] != (5, 0) or race[7] != 1:
+            return {"status": "skipped: expected a one-player LAN Single Race"}
+        count = race[5]
+        if not native_slots <= count <= native_slots + LAN_BOT_COUNT:
+            return {"status": "skipped: unexpected roster size", "slots": count}
+        host = read_words(handle, config + 0xF8, 21)
+        if host is None or host[:3] != (1, 0, 0):
+            return {"status": "skipped: expected the local host in slot 0"}
+        host_car = host[15]
+        car_class = CAR_CLASSES.get(host_car)
+        if car_class is None:
+            return {"status": "skipped: unknown host car class"}
+        _, cars = _lan_racer_cars((host_car,), LAN_BOT_COUNT)
+        grid_indices = STOCK_BOT_GRID if stock_grid else (0,) * LAN_BOT_COUNT
+        host_grid = STOCK_HOST_GRID if stock_grid else None
+        return self._write_lan_bots(handle, config, native_slots, count, car_class, cars,
+                                    grid_indices, host_grid=host_grid, previous_host_grid=host[5]) | {
+                                        "player_car_selections": [host_car],
+                                    }
+
+    def _write_lan_bots(self, handle, config: int, native_slots: int, count: int, car_class: int,
+                        cars: list[int], grid_indices: tuple[int, ...], *,
+                        host_grid: int | None = None, previous_host_grid: int = 0) -> dict:
+        addresses = tuple(config + 0xF8 + slot * 0x54
+                          for slot in range(native_slots, native_slots + len(cars)))
+        previous_rows = []
+        for slot, address in enumerate(addresses, start=native_slots):
+            row = read_words(handle, address, 21)
+            if row is None or row[:3] != (0, 0, 0):
+                return {"status": "skipped: bot slot belongs to the game", "slot": slot}
+            if slot < count and self.previous_bots.get(address) != row:
+                return {"status": "skipped: bot slot already in use", "slot": slot}
+            previous_rows.append(row)
+
+        roster = b"".join(_native_bot_row(car, number, grid_index)
+                          for number, (car, grid_index) in enumerate(zip(cars, grid_indices), 1))
+        _write_data(handle, addresses[0], roster)
+        try:
+            if host_grid is not None:
+                _write_data(handle, config + 0xF8 + 0x14, pack("<I", host_grid))
+            _write_data(handle, config + 0xA8, pack("<I", native_slots + len(cars)))
+        except OSError:
+            _write_data(handle, addresses[0], b"".join(pack("<21I", *row) for row in previous_rows))
+            if host_grid is not None:
+                _write_data(handle, config + 0xF8 + 0x14, pack("<I", previous_host_grid))
+            raise
+        self.bot_rows = addresses
+        return {"status": "inserted native AI racers", "host_class": car_class,
+                "car_selections": cars, "grid_indices": grid_indices}
+
+    def _add_shared_lan_bots(self, handle, config: int, world: int, rows: tuple, level: int, *,
+                             first_slot: int | None = None) -> dict:
+        # A network row can be local on one peer and remote on another.
+        # Preserve its native slot, and derive the car lineup from the shared order.
+        count = len(rows)
+        allowance = _lan_bot_allowance(count)
+        if not allowance:
+            return {"status": "all racer places are occupied by players", "human_count": count,
+                    "bot_count": 0}
+        car_ids = tuple(row[15] for row in rows)
+        if any(car not in CAR_CLASSES for car in car_ids):
+            return {"status": "skipped: unknown car in native roster"}
+        used_grid = tuple(sorted({row[5] for row in rows}))
+        if not world or used_grid[-1] >= 24:
+            return {"status": "skipped: native player grid unavailable"}
+        taken = self._stock_grid_positions(handle, world, used_grid)
+        if len(taken) != len(used_grid):
+            return {"status": "skipped: unreadable native player grid"}
+        # The world builder only populates configured racing slots. Group 0 of
+        # the loaded level still contains every stock starting position.
+        grid_count, = (read_words(handle, level + 0x3C, 1) if level else None) or (0,)
+        records, = (read_words(handle, level + 0x54, 1) if level else None) or (0,)
+        if not records or not 1 <= grid_count <= 24:
+            return {"status": "skipped: track has no stock starting grid"}
+        occupied = list(taken.values())
+        raw_points = []
+        for index in range(grid_count):
+            words = read_words(handle, records + index * 0x24, 3)
+            if words is None:
+                continue
+            point = unpack("<3f", pack("<3I", *words))
+            if all(map(isfinite, point)) and any(point):
+                raw_points.append(point)
+        grid = tuple(index for index in range(7, -1, -1) if index not in taken)[:allowance]
+        points = []
+        for point in reversed(raw_points):
+            if all(dist(point, other) >= MIN_START_SEPARATION for other in occupied):
+                occupied.append(point)
+                points.append(point)
+                if len(points) == allowance:
+                    break
+        if len(grid) != allowance or len(points) != allowance:
+            return {"status": "skipped: insufficient distinct starting positions",
+                    "human_count": count, "bot_count": 0}
+        car_class, cars = _lan_racer_cars(car_ids, allowance)
+        if first_slot is None:
+            first_slot = count
+        addresses = [world + GRID_POSITION_OFFSET + index * 12 for index in grid]
+        originals = [read_words(handle, address, 3) for address in addresses]
+        if any(words is None for words in originals):
+            return {"status": "skipped: unreadable bot grid slots"}
+        added = 0
+        result = {}
+        try:
+            for address, point in zip(addresses, points):
+                _write_data(handle, address, pack("<3f", *point))
+                added += 1
+            result = self._write_lan_bots(handle, config, first_slot, first_slot, car_class, cars, grid)
+        finally:
+            if not self.bot_rows:
+                for address, original in zip(addresses[:added], originals[:added]):
+                    _write_data(handle, address, pack("<3I", *original))
+        return result | {"human_count": count, "bot_count": len(self.bot_rows),
+                         "player_car_selections": car_ids,
+                         "starting_positions": points if self.bot_rows else []}
+
+    def _arm(self, handle, base: int, offset: int) -> None:
+        if offset == GRID_COMPLETE:
+            probe = (b"\x8a", "grid_complete")
+        elif offset in VEHICLE_PROBES:
+            probe = VEHICLE_PROBES[offset]
+        elif offset in NETSTATS_PROBES:
+            probe = NETSTATS_PROBES[offset]
+        elif offset in LAN_OBSERVER_PROBES:
+            probe = LAN_OBSERVER_PROBES[offset]
+        else:
+            probe = PROBES[offset]
+        address = base + offset
+        if address in self.armed:
+            return
+        actual = C.create_string_buffer(1)
+        require(read_process(handle, address, actual, 1, None))
+        if actual.raw != probe[0]:
+            raise ValueError(f"runtime opcode mismatch at RVA 0x{offset:X}")
+        self.armed[address] = probe
+        _write_byte(handle, address, b"\xcc")
+
+    def _netstats_bot_names(self, handle, base: int, screen: int) -> tuple[bytes, ...]:
+        if read_words(handle, screen, 1) != (base + NETSTATS_VTABLE,):
+            return ()
+        list_view, = read_words(handle, screen + 0x150, 1) or (0,)
+        state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+        config, = (read_words(handle, state + 0x48, 1) if state else None) or (0,)
+        if not list_view or not config or read_words(handle, config + 0x94, 2) != (5, 0):
+            return ()
+        count, = read_words(handle, config + 0xA8, 1) or (0,)
+        if not 1 <= count <= 24:
+            return ()
+
+        names = []
+        for address, (name, car) in self.netstats_bots.items():
+            slot, remainder = divmod(address - (config + 0xF8), 0x54)
+            if remainder or not 1 <= slot < count:
+                continue
+            row = read_words(handle, address, 21)
+            if row and row[:3] == (0, 0, 0) and row[15] == car:
+                names.append(name)
+        now = monotonic()
+        names.append(self._sync_status(now).encode("ascii"))
+        names.extend(label for label, expires in self.sync_notices if now < expires)
+        return tuple(names)
+
+    def _netstats_context(self, handle, base: int, address: int, tid: int,
+                          context: Wow64Context) -> Wow64Context:
+        offset = address - base
+        if offset not in NETSTATS_LIST_ENDS:
+            self._arm(handle, base, offset - NETSTATS_NEXT_INSTRUCTION)
+            return context
+
+        suspended = self.netstats_call
+        if suspended is not None:
+            suspended_tid, suspended_address, original, remaining, drawn = suspended
+            if (tid, address) != (suspended_tid, suspended_address):
+                self._arm(handle, base, offset + NETSTATS_NEXT_INSTRUCTION)
+                return context
+            self.netstats_call = None
+        else:
+            original = context
+            remaining = iter(self._netstats_bot_names(handle, base, original.esi))
+            drawn = 0
+
+        name = next(remaining, None)
+        if name is not None:
+            frame, data = _netstats_row_frame(original.esp, address, original.esi, name)
+            try:
+                _write_data(handle, frame, data)
+            except OSError:
+                # If scratch stack space is unavailable, resume the stock list.
+                pass
+            else:
+                self._arm(handle, base, offset)
+                self.netstats_call = (tid, address, original, remaining,
+                                      drawn + int(name.startswith(b"LAN AI ")))
+                call = Wow64Context.from_buffer_copy(bytes(original))
+                call.eip = base + NETSTATS_RENDER_ROW
+                call.esp = frame
+                call.ecx = 0
+                return call
+
+        # Rearm after the restored MOV has actually executed.
+        self._arm(handle, base, offset + NETSTATS_NEXT_INSTRUCTION)
+        if not self.netstats_logged:
+            self.netstats_logged = True
+            with self.report.open("a", encoding="utf-8") as file:
+                file.write(json.dumps({"probe": "netstats_list_end", "bot_rows_rendered": drawn}) + "\n")
+        return original
+
+    def restore(self, handle) -> None:
+        self._close_sync()
+        while self.armed:
+            address, (original, _) = self.armed.popitem()
+            _write_byte(handle, address, original)
+
+    def observe(self, event, handle, base: int) -> None:
+        if event.code == EXIT_PROCESS:
+            self._close_sync()
+            return
+        if event.code == CREATE_PROCESS:
+            for offset in PROBES:
+                self._arm(handle, base, offset)
+            if self.lan_setup_10s:
+                self._arm(handle, base, LAN_SETUP_TIMER)
+                self._arm(handle, base, LAN_SERVER_DEFAULTS)
+            if self.native_lan_traffic or self.native_lan_bot or self.native_lan_police:
+                self._arm(handle, base, VEHICLE_BUDGET)
+            if self.native_lan_bot:
+                self._arm(handle, base, WORLD_GRID_BUILD)
+                self._arm(handle, base, LAN_NETWORK_ROSTER)
+                self._arm(handle, base, LAN_OBSERVER_EMPTY_GRID)
+                self._arm(handle, base, LAN_OBSERVER_DUMMY_ROW)
+            if self.native_lan_bot or self.native_lan_police:
+                self._arm(handle, base, LAN_AI_TUNE)
+            return
+
+        if event.code != EXCEPTION:
+            return
+        record = event.data.exception.record
+        address = record.address
+        if record.code not in BREAKPOINTS or address not in self.armed:
+            return
+        original, name = self.armed[address]
+        thread = require(open_thread(0x18, False, event.tid))
+        context = Wow64Context()
+        netstats_probe = address - base in NETSTATS_PROBES
+        observer_probe = address - base in LAN_OBSERVER_PROBES
+        pending_finish = ()
+        context.flags = X86_REGISTERS_WITH_FPU if netstats_probe or observer_probe else X86_REGISTERS
+        try:
+            require(get_context(thread, C.byref(context)))
+            _write_byte(handle, address, original)
+            del self.armed[address]
+            context.eip = address
+            native_ai_branch = name == "ai_grid_entry" and context.esi in self.bot_rows
+            if native_ai_branch:
+                context.eip = base + 0x0C8E57
+            if name == "replica_vehicle_render":
+                self._arm(handle, base, VEHICLE_RENDER_CALLS[address - base])
+                if self.vehicle_render_poses:
+                    self._before_vehicle_render(handle, context.ecx)
+            elif name == "replica_vehicle_render_next":
+                if self.vehicle_render_poses:
+                    self._arm(handle, base, VEHICLE_RENDER_REARMS[address - base])
+            if name == "native_patrol_seed_point":
+                self._use_patrol_seed(handle, base, event.tid, context)
+            if name == "police_replica_pool":
+                end, _, mode = POLICE_POOL_SELECTORS[address - base]
+                self._arm(handle, base, end)
+                if self.paired_pursuit and self.foreign_patrols and context.ecx == base + POLICE_MANAGER:
+                    selection = self._local_police_selection(handle, base, mode)
+                    if selection is not None:
+                        context.eax = selection
+                        context.eip = base + end
+            elif name == "police_replica_pool_return":
+                if self.paired_pursuit:
+                    self._arm(handle, base, POLICE_SELECTOR_REARMS[address - base])
+            if name in ("police_replica_place", "police_replica_enable"):
+                placing = name == "police_replica_place"
+                end = PLACE_POLICE_RETURN if placing else SET_ACTOR_ENABLED_RETURN
+                self._arm(handle, base, end)
+                arguments = read_words(handle, context.esp, 2)
+                foreign = context.ecx in self.foreign_patrols
+                replica = (context.ecx in self.remote_patrols.values()
+                           or context.ecx in self.remote_helicopters.values())
+                if (arguments and arguments[0] != base + LAN_CLIENT_TICK
+                        and (foreign or (replica and (placing or not arguments[1] & 0xFF)))):
+                    context.eip = base + end
+            elif name == "police_replica_place_return":
+                self._arm(handle, base, PLACE_ROADBLOCK_CAR)
+            elif name == "police_replica_enable_return":
+                self._arm(handle, base, SET_ACTOR_ENABLED)
+            if name == "lan_race_end_check":
+                pending_finish = self._pending_lan_finish(handle, base, context.ecx, context.edi)
+                if pending_finish:
+                    self._arm(handle, base, LAN_RACE_END_RETURN)
+                    context.eip = base + LAN_RACE_END_RETURN
+            if name == "flat_tire_effect":
+                self._capture_flat_tire_effect(handle, base, context)
+            if name == "spike_tire_contact" and self.sync is not None:
+                self._capture_spike_contact(handle, base, context)
+            if name == "police_radio_channel":
+                self._service_radio_channel(handle, base, context)
+            if name == "police_radio_sample" and self.sync is not None:
+                self._radio_sample_context(handle, base, event.tid, context)
+            if name == "native_projectile_local_launch" and self.sync is not None:
+                self._arm(handle, base, PROJECTILE_LOCAL_RETURN)
+                received = self.sync.last_received
+                if received is not None and monotonic() - received < SESSION_TIMEOUT:
+                    context.eip = base + PROJECTILE_LOCAL_RETURN
+            if netstats_probe:
+                context = self._netstats_context(handle, base, address, event.tid, context)
+            elif observer_probe:
+                context = self._lan_observer_context(handle, base, address, event.tid, context)
+            require(set_context(thread, C.byref(context)))
+        finally:
+            close(thread)
+
+        if (netstats_probe or observer_probe or name == "native_patrol_seed_point"
+                or name.startswith(("police_replica_", "replica_vehicle_render"))):
+            return
+
+        payload = {"probe": name, "rva": f"0x{address - base:X}"}
+        if name == "lan_race_end_rearm":
+            self._arm(handle, base, LAN_RACE_END_CHECK)
+            return
+        if name == "lan_race_end_check":
+            if pending_finish and pending_finish == self.last_pending_finish:
+                return
+            self.last_pending_finish = pending_finish
+            payload.update(deferred=bool(pending_finish), still_racing=list(pending_finish))
+        elif name == "lan_setup_timer":
+            # The active host reads both deadlines from this same server object.
+            _write_data(handle, context.esi + 0xA0, pack("<2I", LAN_SETUP_MILLISECONDS,
+                                                       LAN_SETUP_MILLISECONDS))
+            payload.update(max_setup_ms=LAN_SETUP_MILLISECONDS, countdown_ms=LAN_SETUP_MILLISECONDS)
+            self._arm(handle, base, LAN_SERVER_DEFAULTS)
+            if self.native_lan_bot:
+                self._arm(handle, base, WORLD_GRID_BUILD)
+                self._arm(handle, base, LAN_CONNECTED_COUNT)
+                self._arm(handle, base, LAN_NETWORK_ROSTER)
+        elif name == "lan_server_defaults":
+            self._arm(handle, base, LAN_SETUP_TIMER)
+        elif name == "lan_ai_tune":
+            payload.update(self._set_advanced_difficulty(handle, base))
+        elif name == "lan_connected_count":
+            ready, = read_words(handle, context.ebp - 0x38, 1) or (0,)
+            connected = context.eax
+            if 1 <= connected <= LAN_MAX_HUMANS and 0 <= ready <= connected:
+                payload.update(connected_players=connected, ready_players=ready,
+                               bot_slots_available=_lan_bot_allowance(connected))
+                if connected > 1 and ready < connected:
+                    _write_data(handle, context.esi + 0xA0,
+                                pack("<2I", LAN_SHARED_SETUP_MILLISECONDS, LAN_SHARED_SETUP_MILLISECONDS))
+                    payload["selection_window_ms"] = LAN_SHARED_SETUP_MILLISECONDS
+        elif name == "lan_network_roster":
+            race = read_words(handle, context.eax + 0x94, 8)
+            if race is not None and race[:2] == (5, 0):
+                payload.update(native_roster_slots=race[5], native_human_slots=race[7])
+        elif name == "lan_observer_dummy_row":
+            slot, = read_words(handle, context.edi + 4, 1) or (0xFFFFFFFF,)
+            payload.update(slot=slot)
+        elif name == "race_factory":
+            words = read_words(handle, context.esp, 5)
+            if words is not None:
+                caller, race_type, subtype, _, flags = words
+                payload.update(caller_rva=f"0x{caller - base:X}", race_type=race_type,
+                               subtype=subtype, flags=f"0x{flags:X}")
+                if self.native_lan_bot and (race_type, subtype) == (0, 5):
+                    self._arm(handle, base, WORLD_GRID_BUILD)
+                if (self.native_lan_bot or self.native_lan_police) and (race_type, subtype) == (0, 5):
+                    self._arm(handle, base, LAN_AI_TUNE)
+        elif name == "world_grid_build":
+            state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+            world, config = (read_words(handle, state + 0x44, 2) if state else None) or (0, 0)
+            if (world and world == context.ecx and config and not self.prepared_grid
+                    and read_words(handle, config + 0x94, 2) == (5, 0)
+                    and read_words(handle, config + 0xA8, 4) == (1, 0, 1, 0)):
+                level, = read_words(handle, state + 0x18, 1) or (0,)
+                grid_count, = (read_words(handle, level + 0x3C, 1) if level else None) or (0,)
+                if grid_count >= 8:
+                    old_index, = read_words(handle, config + 0xF8 + 0x14, 1) or (0,)
+                    police = self._add_lan_police(handle, base, config) if self.native_lan_police else {}
+                    slots = 1 + police.get("cop_count", 0)
+                    if not self.native_lan_police or slots == 1 + LAN_POLICE_COUNT:
+                        bots = self._add_lan_bots(handle, config, slots, stock_grid=True)
+                        if bots.get("car_selections"):
+                            self.prepared_grid = (config, world, old_index, police, bots)
+                        payload.update(stock_grid_count=grid_count, native_lan_bot=bots)
+                    if police:
+                        payload["native_lan_police"] = police
+        elif name == "grid_roster":
+            count, = read_words(handle, context.ebx + 0xA8, 1) or (0,)
+            payload["declared_slots"] = count
+            if context.edi == 0 and 0 < count <= 24:
+                payload["rows"] = [_grid_row(handle, context.eax + slot * 0x54)
+                                   for slot in range(count)]
+            if self.native_lan_traffic or self.native_lan_bot or self.native_lan_police:
+                self._arm(handle, base, GRID_COMPLETE)
+            if self.native_lan_bot:
+                for offset in GRID_PROBES:
+                    self._arm(handle, base, offset)
+        elif name == "grid_complete":
+            self.previous_bots = {address: row for address in self.bot_rows
+                                  if (row := read_words(handle, address, 21)) is not None}
+            self.netstats_bots = {
+                address: (f"LAN AI {number}".encode("ascii"), self.previous_bots[address][15])
+                for number, address in enumerate(self.bot_rows, 1)
+                if address in self.previous_bots
+            }
+            if self.netstats_bots:
+                for offset in NETSTATS_LIST_ENDS:
+                    self._arm(handle, base, offset)
+                payload["netstats_bot_names"] = [name.decode("ascii") for name, _ in self.netstats_bots.values()]
+            self.bot_rows = ()
+            self.prepared_grid = None
+            self.previous_police = {address: row for address in self.police_rows
+                                    if (row := read_words(handle, address, 21)) is not None}
+            state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+            sync = self._start_sync(handle, base, state)
+            if sync:
+                payload["lan_sync"] = sync
+            self.sync_failed = bool(self.sync_settings and self.sync is None)
+            if self.sync_settings:
+                for offset in NETSTATS_LIST_ENDS:
+                    self._arm(handle, base, offset)
+            self.police_rows = ()
+            self.police_calls_remaining = 0
+            self._arm(handle, base, 0x0C8DAA)
+            self._arm(handle, base, 0x101240)
+            if self.native_lan_traffic or self.native_lan_bot or self.native_lan_police:
+                self._arm(handle, base, VEHICLE_BUDGET)
+            if self.native_lan_bot:
+                self._arm(handle, base, WORLD_GRID_BUILD)
+                self._arm(handle, base, LAN_CONNECTED_COUNT)
+                self._arm(handle, base, LAN_NETWORK_ROSTER)
+                self._arm(handle, base, LAN_OBSERVER_EMPTY_GRID)
+                self._arm(handle, base, LAN_OBSERVER_DUMMY_ROW)
+            if self.native_lan_bot or self.native_lan_police:
+                self._arm(handle, base, LAN_AI_TUNE)
+        elif name == "vehicle_budget":
+            self._close_sync()
+            self.netstats_bots.clear()
+            self.netstats_logged = False
+            for offset in NETSTATS_PROBES:
+                if (probe := self.armed.pop(base + offset, None)) is not None:
+                    _write_byte(handle, base + offset, probe[0])
+            prepared = self.prepared_grid
+            if prepared is not None:
+                cops = prepared[3].get("cop_count", 0)
+                expected = (1 + cops + len(self.bot_rows), cops, 1, 0)
+                if prepared[0] != context.ebx or read_words(handle, context.ebx + 0xA8, 4) != expected:
+                    prepared = None
+            if prepared is None:
+                self.bot_rows = ()
+                self.prepared_grid = None
+            self.traffic_config = None
+            self.traffic_remaining = 0
+            self.traffic_cars = ()
+            self.busted = False
+            self.observer_ticks = 0
+            self.shared_racers = ()
+            self.last_pending_finish = ()
+            self.police_calls_remaining = 0
+            config = context.ebx
+            race = read_words(handle, config + 0x94, 8)
+            state = 0
+            if race and race[:2] == (5, 0):
+                payload["native_grid_slots"] = race[5]
+                state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+                client, = (read_words(handle, state + 0x70, 1) if state else None) or (0,)
+                identity_status = read_words(handle, client + 0x178, 2) if client else None
+                if identity_status:
+                    identity, status = identity_status
+                    payload.update(lan_client_state=status & 0xFFFF,
+                                   lan_client_slot=unpack("<h", pack("<H", identity >> 16))[0])
+            shared = ()
+            observing = payload.get("lan_client_state") == 8 and payload.get("lan_client_slot") == -1
+            if (prepared is None and race and race[:2] == (5, 0)
+                    and 1 <= race[5] <= LAN_MAX_HUMANS and race[6] == 0
+                    and (race[5] >= 2 or observing)):
+                shared = _lan_human_rows(handle, config, race[5])
+            solo_observer = observing and len(shared) == 1
+            if self.sync_settings and race and race[:2] == (5, 0):
+                host = read_words(handle, config + 0xF8, 21)
+                car_ids = (tuple(row[15] for row in shared) if shared
+                           else (host[15],) if host and host[:3] == (1, 0, 0) else ())
+                if car_ids and all(car in CAR_CLASSES for car in car_ids):
+                    self.sync_config = config
+                    self.sync_cars = car_ids
+            if len(shared) >= 2:
+                self.shared_racers = (config, len(shared))
+                self._arm(handle, base, LAN_RACE_END_CHECK)
+            if shared and self.native_lan_bot:
+                world, = (read_words(handle, state + 0x44, 1) if state else None) or (0,)
+                level, = (read_words(handle, state + 0x18, 1) if state else None) or (0,)
+                if not solo_observer:
+                    payload["native_lan_bot"] = self._add_shared_lan_bots(handle, config, world, shared, level)
+            native_slots = len(shared) or 1
+            if self.native_lan_police:
+                police = prepared[3] if prepared else self._add_lan_police(handle, base, config, shared)
+                payload["native_lan_police"] = police
+                probes = (POLICE_ROSTER_SPAWN,
+                          POLICE_PURSUIT_STARTED, BUSTED_OVERLAY,
+                          RACE_END_SCHEDULED, RACE_RESULTS_WINDOW,
+                          POLICE_SPAWN_ON_APPROACH, POLICE_SPAWN_AHEAD)
+                if police.get("cop_count"):
+                    self.police_calls_remaining = police["cop_count"]
+                    native_slots += self.police_calls_remaining
+                    for probe in probes:
+                        self._arm(handle, base, probe)
+                else:
+                    for probe in (*probes, POLICE_PATROL_REGISTERED, POLICE_RESERVE_REGISTERED):
+                        probe_address = base + probe
+                        if probe_address in self.armed:
+                            original, _ = self.armed.pop(probe_address)
+                            _write_byte(handle, probe_address, original)
+            if self.native_lan_bot and solo_observer:
+                # The single-driver host appends police first. Keep its slot
+                # order even though the same driver appears remote here.
+                payload["native_lan_bot"] = self._add_shared_lan_bots(
+                    handle, config, world, shared, level, first_slot=native_slots)
+            elif self.native_lan_bot and not shared:
+                if race and race[:2] == (5, 0) and race[7] > 1:
+                    payload["native_lan_bot"] = {"status": "skipped: finalized human roster unavailable"}
+                elif prepared:
+                    _, world, old_index, _, bots = prepared
+                    positions = self._stock_grid_positions(handle, world)
+                    payload["native_lan_bot"] = bots
+                    if positions:
+                        payload["stock_grid_positions"] = positions
+                    else:
+                        # The runtime may have rebuilt the track after the first grid pass.
+                        _write_data(handle, context.ebx + 0xF8 + 0x14, pack("<I", old_index))
+                        for row in self.bot_rows:
+                            _write_data(handle, row + 0x14, pack("<I", 0))
+                        payload["stock_grid_status"] = "native positions unavailable at vehicle allocation"
+                else:
+                    state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+                    world, = (read_words(handle, state + 0x44, 1) if state else None) or (0,)
+                    positions = self._stock_grid_positions(handle, world) if world else {}
+                    payload["native_lan_bot"] = self._add_lan_bots(
+                        handle, context.ebx, native_slots, stock_grid=bool(positions))
+                    if positions and self.bot_rows:
+                        payload["stock_grid_positions"] = positions
+            if self.native_lan_traffic:
+                traffic = self._set_lan_traffic(handle, context.ebx, native_slots)
+                payload["native_lan_traffic"] = traffic
+                if traffic.get("count"):
+                    self.traffic_config = context.ebx
+                    self.traffic_remaining = traffic["count"]
+                    host_car, = read_words(handle, config + 0xF8 + 0x3C, 1) or (0xFFFFFFFF,)
+                    car_ids = tuple(row[15] for row in shared) or (host_car,)
+                    if all(car in CAR_CLASSES for car in car_ids):
+                        rng = _lan_lineup_random(car_ids, b"traffic")
+                        self.traffic_cars = tuple(rng.sample(CIVILIAN_CARS, self.traffic_remaining))
+                        payload["native_lan_traffic"]["car_selections"] = self.traffic_cars
+                    self._arm(handle, base, TRAFFIC_SPAWN)
+        elif name == "native_traffic_spawn":
+            if self.traffic_config is not None and self.traffic_remaining > 0:
+                # The LAN constructor reads the car from the next free world's
+                # roster slot. The traffic picker keeps its choice on the AI object.
+                occupied = read_words(handle, context.ecx + 0x14, 24)
+                car, = read_words(handle, context.esi + 0x164, 1) or (0xFFFFFFFF,)
+                if occupied is not None and 0 in occupied and car in CIVILIAN_CARS:
+                    picked = (self.traffic_cars[-self.traffic_remaining] if self.traffic_cars else car)
+                    slot = occupied.index(0)
+                    row = self.traffic_config + 0xF8 + slot * 0x54
+                    if read_words(handle, row, 3) == (0, 0, 0):
+                        previous, = read_words(handle, row + 0x3C, 1) or (0xFFFFFFFF,)
+                        _write_data(handle, row + 0x3C, pack("<I", picked))
+                        if self.sync is not None:
+                            self.sync_actors[slot] = TRAFFIC, picked
+                        payload.update(slot=slot, native_traffic_car=picked, original_selection=car,
+                                       previous_car=previous)
+                self.traffic_remaining -= 1
+                self._arm(handle, base, TRAFFIC_CREATED)
+        elif name == "native_traffic_created":
+            payload["traffic_entity_ready"] = bool(context.eax)
+            if self.traffic_remaining > 0:
+                self._arm(handle, base, TRAFFIC_SPAWN)
+        elif name in {"native_police_patrol_registered", "native_police_reserve_registered"}:
+            payload["pool_index"] = context.edx
+            if self.police_calls_remaining > 0:
+                self._arm(handle, base, POLICE_ROSTER_SPAWN)
+        elif name == "native_police_spawn_on_approach":
+            payload.update(self._police_spawn_result(handle, base, context.eax, context.esi))
+        elif name == "native_police_spawn_ahead":
+            payload.update(self._police_spawn_result(handle, base, context.ecx, context.edx))
+        elif name == "native_police_pursuit_started":
+            if self.sync is not None:
+                unit = context.esi
+                if unit and read_words(handle, unit, 1) == (base + POLICE_CAR_VTABLE,):
+                    actor, = read_words(handle, unit + 0x170, 1) or (0,)
+                    if actor:
+                        slot, = read_words(handle, actor + 0x6EC, 1) or (0xFFFFFFFF,)
+                        if 0 <= slot < 24:
+                            payload.update(police_slot=slot,
+                                           owner=(slot in self.local_patrol_slots) if self.paired_pursuit else None)
+                self._sync_event(handle, base, PURSUIT)
+                self._arm(handle, base, POLICE_PURSUIT_REARM)
+        elif name == "native_police_pursuit_rearm":
+            if self.sync is not None:
+                self._arm(handle, base, POLICE_PURSUIT_STARTED)
+            return
+        elif name == "projectile_camera_matrix":
+            now = monotonic()
+            self._prune_projectile_shakes(now)
+            if self.sync is not None and self.projectile_shakes:
+                self._apply_projectile_shake(handle, base, context.ebp, now)
+                self._arm(handle, base, CAMERA_MATRIX_NEXT)
+            return
+        elif name == "projectile_camera_rearm":
+            self._prune_projectile_shakes(monotonic())
+            if self.sync is not None and self.projectile_shakes:
+                self._arm(handle, base, CAMERA_MATRIX_READY)
+            return
+        elif name == "flat_wheel_visual_entry":
+            self._begin_flat_wheel_visual(handle, base, event.tid, context)
+            return
+        elif name == "flat_wheel_visual_ready":
+            self._finish_flat_wheel_visual(handle, base, event.tid, context)
+            if any(self.visual_tire_masks) or self.flat_visual_restore:
+                self._arm(handle, base, WHEEL_VISUAL_ENTRY)
+            return
+        elif name == "flat_tire_effect":
+            return
+        elif name == "flat_tire_effect_next":
+            if self.wheel_fx_world:
+                self._arm(handle, base, FLAT_TIRE_SPARK_CALL)
+            return
+        elif name == "spike_tire_contact":
+            return
+        elif name == "spike_tire_contact_next":
+            if self.sync is not None:
+                self._arm(handle, base, SPIKE_CONTACT)
+            return
+        elif name == "police_radio_channel":
+            return
+        elif name == "police_radio_channel_next":
+            if self.radio_holds:
+                self._arm(handle, base, RADIO_CHANNEL_SERVICE)
+            return
+        elif name == "police_radio_sample":
+            return
+        elif name == "police_radio_started":
+            self._radio_started(handle, base, event.tid, context)
+            return
+        elif name == "police_radio_rearm":
+            if self.sync is not None:
+                self._arm(handle, base, SPEECH_SAMPLE)
+            return
+        elif name == "native_projectile_local_launch":
+            return
+        elif name == "native_projectile_local_return":
+            if self.sync is not None and not self.sync.hosting:
+                self._arm(handle, base, PROJECTILE_LOCAL_LAUNCH)
+            return
+        elif name == "native_projectile_rearm":
+            if self.sync is not None and self.sync.hosting:
+                self._arm(handle, base, PROJECTILE_REARM[address - base])
+            return
+        elif name == "native_projectile_effect":
+            if self.sync is not None and self.sync.hosting:
+                kind, after = PROJECTILE_AUDIO_PROBES[address - base]
+                self._arm(handle, base, after)
+                args = read_words(handle, context.esp, 5)
+                profile = 0x32 if kind == PROJECTILE_LAUNCH else 0x31
+                if args is not None and args[3:] == (profile, 100):
+                    point = unpack("<3f", pack("<3I", *args[:3]))
+                    if address - base == PROJECTILE_COLLISION_AUDIO:
+                        self.projectile_collision_audio[event.tid, context.ebp] = point
+                    else:
+                        values = (*point, 0., 0., 0., 1) if kind == PROJECTILE_IMPACT else point
+                        self._publish_projectile(handle, base, kind, UNKNOWN_PLAYER, values)
+            return
+        elif name == "native_projectile_collision":
+            if self.sync is not None and self.sync.hosting:
+                self._arm(handle, base, PROJECTILE_COLLISION_RETURN)
+                key = event.tid, context.ebp
+                point = self.projectile_collision_audio.pop(key, None)
+                effects = point is not None
+                if point is None:
+                    projectile = context.esi
+                    body, = (read_words(handle, projectile + 0xE0, 1) if projectile else None) or (0,)
+                    raw = read_words(handle, body + 0x2A8, 3) if body else None
+                    if raw is not None:
+                        point = unpack("<3f", pack("<3I", *raw))
+                self.projectile_collision[key] = point, effects, UNKNOWN_PLAYER, (0., 0., 0.)
+            return
+        elif name == "native_projectile_collision_return":
+            if self.sync is not None and self.sync.hosting:
+                self._arm(handle, base, PROJECTILE_COLLISION)
+                pending = self.projectile_collision.pop((event.tid, context.ebp), None)
+                if pending is not None:
+                    point, effects, slot, delta = pending
+                    if point is not None and (effects or slot != UNKNOWN_PLAYER):
+                        self._publish_projectile(handle, base, PROJECTILE_IMPACT, slot,
+                                                 (*point, *delta, int(effects)))
+            return
+        elif name == "native_projectile_impulse_start":
+            if self.sync is not None and self.sync.hosting:
+                self._arm(handle, base, PROJECTILE_IMPULSE_END)
+                before = self._projectile_velocity(handle, context.esi)
+                self.projectile_impulse = (event.tid, context.ebp, context.edi, context.esi, before)
+            return
+        elif name == "native_projectile_impulse_end":
+            if self.sync is not None and self.sync.hosting:
+                self._arm(handle, base, PROJECTILE_IMPULSE_START)
+                pending = self.projectile_impulse
+                self.projectile_impulse = None
+                if pending and pending[:3] == (event.tid, context.ebp, context.edi):
+                    _, _, wrapper, body, before = pending
+                    actor, = read_words(handle, wrapper + 0x170, 1) or (0,)
+                    actual_body, slot = (read_words(handle, actor + 0x6E8, 2) if actor else None) or (0, -1)
+                    state, = read_words(handle, base + GAME_STATE_POINTER, 1) or (0,)
+                    world, = (read_words(handle, state + 0x44, 1) if state else None) or (0,)
+                    if (world and body == actual_body and 0 <= slot < 24
+                            and read_words(handle, world + 0x14 + slot * 4, 1) == (actor,)):
+                        after = self._projectile_velocity(handle, body)
+                        if before and after:
+                            delta = tuple(after[i] - before[i] for i in (0, 2, 4))
+                            key = event.tid, context.ebp
+                            collision = self.projectile_collision.get(key)
+                            if collision and all(isfinite(v) and abs(v) <= 2 for v in delta):
+                                point, effects, _, _ = collision
+                                if point is None:
+                                    raw = read_words(handle, body + 0x2A8, 3)
+                                    if raw is not None:
+                                        point = unpack("<3f", pack("<3I", *raw))
+                                self.projectile_collision[key] = point, effects, slot, delta
+            return
+        elif name == "native_police_sync_event":
+            if self.sync is not None:
+                kind, _, after, _ = POLICE_SYNC_EVENTS[address - base]
+                # At the successful roadblock radio branch ESI is the selected native entry.
+                if kind == ROADBLOCK:
+                    words = read_words(handle, context.esi + 0x10, 3) if context.esi else None
+                    if words is not None:
+                        point = unpack("<3f", pack("<3I", *words))
+                        if all(isfinite(x) and abs(x) <= 100_000 for x in point):
+                            with self.report.open("a", encoding="utf-8") as file:
+                                file.write(json.dumps({"probe": "lan_native_roadblock",
+                                                       "host": self.sync.hosting,
+                                                       "position": point}) + "\n")
+                # The stock loop places one strip at a time for the same deployment.
+                if self.sync.hosting and (kind != SPIKES or context.edi == context.ebx + 0x24):
+                    self._sync_event(handle, base, kind)
+                self._arm(handle, base, after)
+            return
+        elif name == "native_police_sync_rearm":
+            if self.sync is not None:
+                self._arm(handle, base, POLICE_SYNC_REARM[address - base])
+            return
+        elif name in {"native_busted_overlay", "race_end_scheduled", "race_results_window"}:
+            if name == "native_busted_overlay":
+                self.busted = True
+                self._sync_event(handle, base, BUSTED)
+                if self._active_lan_guest(handle, base):
+                    self.observer_ticks = LAN_OBSERVER_MAX_TICKS
+                    self._arm(handle, base, LAN_CLIENT_TICK)
+                    payload["observer_camera_queued"] = True
+            payload.update(self._local_lan_result(handle, base))
+        elif name in {"ai_grid_entry", "spawn_native_ai", "network_grid_entry", "native_police_spawn_call"}:
+            payload["slot"] = context.edi
+            payload["row"] = _grid_row(handle, context.esi)
+            if native_ai_branch:
+                payload["native_lan_bot"] = "entered native AI branch"
+                self._arm(handle, base, 0x0C8E6B)
+            if name == "spawn_native_ai" and context.esi in self.bot_rows[:-1]:
+                self._arm(handle, base, 0x0C8E3C)
+            if name in {"spawn_native_ai", "native_police_spawn_call"}:
+                args = read_words(handle, context.esp, 5)
+                if args is not None:
+                    payload["spawn_args"] = args
+                if name == "native_police_spawn_call" and self.police_calls_remaining > 0:
+                    self.police_calls_remaining -= 1
+                    reserve = payload["row"].get("police_reserve") == 1
+                    self._arm(handle, base, POLICE_RESERVE_REGISTERED if reserve else POLICE_PATROL_REGISTERED)
+        with self.report.open("a", encoding="utf-8") as file:
+            file.write(json.dumps(payload) + "\n")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("game", type=Path, help="HP2RampTest.exe from an isolated game copy")
+    parser.add_argument("report", type=Path, nargs="?", help="new JSONL trace file")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--quick-race", action="store_true", help="start an offline AI control")
+    mode.add_argument("--native-lan-bot", action="store_true",
+                      help="fill up to five racing places with native bots in LAN Single Race")
+    parser.add_argument("--native-lan-traffic", action="store_true",
+                        help="enable five civilian cars in LAN Single Race")
+    parser.add_argument("--native-lan-police", action="store_true",
+                        help="enable two police patrols and two reserves in LAN Single Race")
+    parser.add_argument("--lan-sync-settings", type=Path,
+                        help="INI with the private LAN host address and shared key")
+    args = parser.parse_args()
+    if args.quick_race and (args.native_lan_traffic or args.native_lan_police):
+        parser.error("native LAN traffic and police require the multiplayer menu")
+    game = args.game.resolve()
+    report = args.report
+    if report is None:
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        report = game.parent.parent / f"lan-five-four-{timestamp}.jsonl"
+    try:
+        if game.name.casefold() != "hp2ramptest.exe" or sha256(game.read_bytes()).hexdigest() != BUILD_SHA256:
+            raise ValueError("requires the identified PC 242 executable in an isolated test copy")
+        settings_path = args.lan_sync_settings or game.parent.parent / "HP2 LAN Sync.ini"
+        sync_settings = load_settings(settings_path) if not args.quick_race else None
+        with report.open("x", encoding="utf-8") as file:
+            file.write(json.dumps({"build_sha256": BUILD_SHA256,
+                                   "lan_mod_revision": 39,
+                                   "lan_police_scope": "paired_when_two_pilots",
+                                   "lan_radio_scope": "bidirectional",
+                                   "lan_sync": sync_settings is not None,
+                                   "mode": "offline-control" if args.quick_race else "menu",
+                                   "lan_setup_ms": None if args.quick_race else LAN_SETUP_MILLISECONDS,
+                                   "native_lan_bot": args.native_lan_bot,
+                                   "native_lan_traffic": args.native_lan_traffic,
+                                   "native_lan_police": args.native_lan_police}) + "\n")
+        flags = ("+nomovie",)
+        if args.quick_race:
+            flags += ("-nofrontend", "-track", "0", "-aicars", "1", "-aicops", "0", "-laps", "1")
+        crash_report = report.with_suffix(".crash.jsonl")
+        raise SystemExit(capture(game, flags, crash_report,
+                                 RaceSetupTrace(report, args.native_lan_bot,
+                                                args.native_lan_traffic, args.native_lan_police,
+                                                lan_setup_10s=not args.quick_race,
+                                                sync_settings=sync_settings, game_dir=game.parent)))
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    main()

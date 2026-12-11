@@ -1,0 +1,12 @@
+/Joc/
+/Python/
+/HP2 LAN Sync.ini
+/.env*
+*.exe
+*.dll
+*.zip
+*.jsonl
+*.log
+*.dmp
+*.lnk
+__pycache__/
